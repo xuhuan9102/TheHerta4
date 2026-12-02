@@ -364,12 +364,12 @@ def _lod_frameanalysis_dirs(workspace_root):
     return paths
 
 
-def frameanalysis_dir_from_workspace(workspace_root: str, lod_name: str = "") -> str:
+def frameanalysis_dir_from_workspace(workspace_root: str, lod_name: str = "", *, log_name: str = "log.txt") -> str:
     """优先选当前 LOD 的日志，其次选工作空间登记的通用日志。"""
     lod_name = str(lod_name or "").strip().upper()
     lod_paths = _lod_frameanalysis_dirs(workspace_root)
     lod_path = lod_paths.get(lod_name, "")
-    if lod_path and os.path.isfile(os.path.join(lod_path, "log.txt")):
+    if lod_path and os.path.isfile(os.path.join(lod_path, log_name)):
         return lod_path
     # 工作空间全局记录可能是当前活动工作页，避免借用已知属于其它 LOD 的抓帧。
     other_lod_paths = {
@@ -378,7 +378,7 @@ def frameanalysis_dir_from_workspace(workspace_root: str, lod_name: str = "") ->
     for config_path in _frameanalysis_candidates(workspace_root):
         folder = _recorded_frameanalysis_dir(config_path, workspace_root)
         if folder and os.path.normcase(folder) not in other_lod_paths and os.path.isfile(
-            os.path.join(folder, "log.txt")
+            os.path.join(folder, log_name)
         ):
             return folder
     return ""

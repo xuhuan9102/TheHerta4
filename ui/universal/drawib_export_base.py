@@ -27,8 +27,8 @@ class DrawIBExportBase:
             weld_by_group=weld_by_group,
         )
 
-    def generate_buffer_files(self, output_folder: str):
-        for drawib_model in self.drawib_model_list:
+    def generate_buffer_files(self, output_folder: str, *, models=None):
+        for drawib_model in self.drawib_model_list if models is None else models:
             draw_ib = drawib_model.draw_ib
 
             if drawib_model.combine_ib:

@@ -210,6 +210,9 @@ class ExportRoundExecutor:
             _run_exporter(ExportIdentityV(blueprint_model=blueprint_model), "export_buffers_only")
         elif GlobalConfig.logic_name == LogicName.SRMI:
             _run_exporter(ExportSRMI(blueprint_model=blueprint_model), "export_buffers_only")
+        elif GlobalConfig.logic_name == LogicName.ZZMIDX12:
+            from ..ui.universal.zzmidx12 import ExportZZMIDX12
+            _run_exporter(ExportZZMIDX12(blueprint_model=blueprint_model), "export_buffers_only")
         elif LogicName.is_zzmi_family(GlobalConfig.logic_name):
             _run_exporter(ExportZZMI(blueprint_model=blueprint_model), "export_buffers_only")
         elif GlobalConfig.logic_name == LogicName.WWMI:
