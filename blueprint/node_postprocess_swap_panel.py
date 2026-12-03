@@ -15,7 +15,6 @@
 
 import math
 import os
-import glob
 import re
 import shutil
 import uuid
@@ -2339,10 +2338,9 @@ class _SSMTNode_PostProcess_SwapPanelMixin:
         if _ini_path:
             target_ini_file = _ini_path
         else:
-            ini_files = glob.glob(os.path.join(mod_export_path, "*.ini"))
-            if not ini_files:
+            target_ini_file = find_primary_ini(mod_export_path, GlobalConfig.get_generate_mod_name())
+            if not target_ini_file:
                 return False
-            target_ini_file = ini_files[0]
 
         print(f"物体切换面板{'原地刷新' if _in_place else '开始执行'}: {target_ini_file}")
 
