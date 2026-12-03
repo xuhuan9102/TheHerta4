@@ -41,6 +41,23 @@ class DragBufferBindingTests(unittest.TestCase):
         node._emit_component_resources(sections, comp, "unit")
         return node, sections, comp, blend
 
+    def test_short_native_stream_preserves_its_attributes_and_clears_missing_rows(self):
+        path = Path(__file__).resolve().parents[1] / "Toolset/drag_interaction/rzm_jiggle_seed.hlsl"
+        sections = {"[Seed]": [f"cs = {path.as_posix()}", "cs-t0 = ref ResourceSeedSource",
+                               "cs-u0 = ref ResourceSeedOutput",
+                               "x115 = 20", "dispatch = 1, 1, 1"]}
+        with tempfile.TemporaryDirectory() as temp:
+            runner = self.runtime.GeneratedCloth(temp, sections, {})
+            try:
+                words = np.arange(1, 11, dtype="<u4")
+                runner.external("ResourceSeedSource", words, 4, 42)
+                buffer = runner.external("ResourceSeedOutput", np.full(20, 99, dtype="<u4"), 4, 42, flags=136)
+                runner.execute("Seed")
+                actual = runner.gpu.read_bytes(buffer.pointer, buffer.size).view("<u4")
+                np.testing.assert_array_equal(actual, np.r_[words, np.zeros(10, dtype="<u4")])
+            finally:
+                runner.close()
+
     def test_component_pin_matches_its_structured_consumers(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

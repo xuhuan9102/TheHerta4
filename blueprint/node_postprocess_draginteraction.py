@@ -5249,6 +5249,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         # 缺省时退到与 dispatch 相同的 100000 假设。
         _vc = int(comp.get("vertex_count", 0) or 0) or 100000
         comp_resources = {
+            f"[ResourceDragHookInputVB0_{cn}_{ns}]": [],
             f"[ResourceDragDetect{cn}ObjectMap_{ns}]": [
                 "type = Buffer", "format = R32G32B32A32_FLOAT",
                 f"filename = {res_dir}/{stem}ObjectMap.buf",
@@ -6752,6 +6753,10 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         cn = comp["comp_name"]
         part_tag = f"{cn}P{p_idx}"
         temp_vb0 = f"ResourceDragJiggleTempVB0_{cn}_{ns}"
+        input_vb0 = f"ResourceDragHookInputVB0_{cn}_{ns}"
+        vertex_stride = self._get_vertex_attribute_layout("position")[0]
+        vertex_count = int(comp.get("vertex_count", 0) or 0) or 100000
+        input_ready = f"{input_vb0}->size >= {vertex_count * vertex_stride}"
         last_dispatch = f"$ssmtdrag_last_dispatch_{cn}_{ns}"
         lines = [f"\t; --- DRAG HOOK BEGIN {part_tag}_{ns} ---"]
         if bone_draw is not None:
@@ -6763,6 +6768,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 lines.extend(bind_bone_matrix_input(comp, ns, bone_draw))
         if comp.get('cloth_bind'):
             lines.append('\trun = ' + comp['cloth_bind'])
+        lines.append(f"\t{input_vb0} = ref vb0")
         if self.enable_viewport_probe:
             # 视口探针快照：armed 时抓本帧角色渲染 RT 供探针分析视口矩形。
             # 注意：条件里不能写 ResourceDragViewportSource === null —— 该资源是
@@ -6776,7 +6782,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             ])
         lines.append(f"\t$ssmtdrag_drawn_{ns} = 1")
         if include_detect:
-            gate = f"\tif {drag_mode_var} >= 1 && $ObjectDetectAllowed_{ns} == 1"
+            gate = f"\tif {drag_mode_var} >= 1 && $ObjectDetectAllowed_{ns} == 1 && {input_ready}"
             next_detect = []
             if bone_draw is not None:
                 last_frame = f"$ssmtdrag_last_detect_{part_tag}_{ns}"
@@ -6796,7 +6802,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 "\tendif",
             ])
         cloth_var = f"$ssmtcloth_{ns}_{cn}_" if comp.get('cloth') else None
-        can_jiggle = f"\tif {drag_mode_var} >= 2 && $ssmtdrag_mode_{ns} == 1"
+        can_jiggle = f"\tif {drag_mode_var} >= 2 && $ssmtdrag_mode_{ns} == 1 && {input_ready}"
         dispatch = f"\t\tif time != {last_dispatch}"
         if cloth_var:
             can_jiggle += f" && ({cloth_var}slot == 0 || {cloth_var}intent == 1 || $isMouseButtonDown == 0)"
@@ -6842,6 +6848,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             lines += [f"\t\t{cloth_var}overlay_time = time"]
         lines.extend([
             "\tendif",
+            f"\t{input_vb0} = null",
             *(['\trun = ' + comp['cloth_publish']] if comp.get('cloth_publish') else []),
             *(['\tpost run = ' + comp['cloth_restore']] if comp.get('cloth_publish') and bone_draw is None else []),
             f"\t; --- DRAG HOOK END {part_tag}_{ns} ---",

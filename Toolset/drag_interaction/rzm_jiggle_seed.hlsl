@@ -9,6 +9,6 @@ void main(uint3 id : SV_DispatchThreadID)
     Snapshot.GetDimensions(sourceCount);
     Output.GetDimensions(outputCount);
     uint words = (uint)IniParams[115].x;
-    if (sourceCount < words || outputCount != words || id.x >= words) return;
-    Output[id.x] = Snapshot[id.x];
+    if (outputCount != words || id.x >= words) return;
+    Output[id.x] = id.x < sourceCount ? Snapshot[id.x] : 0;
 }
