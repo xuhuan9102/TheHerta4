@@ -24,6 +24,8 @@ static const float FLUID_RADIUS_DEFAULT=0.0028000000;
 // speed the strength level implies, so old mods are untouched.
 float fluidLaunchSpeedOf(float4 row){float v=row.x;return v>0?min(v,6.0):0;}
 float fluidRadiusOf(float4 row){float r=row.x;return r>1e-6?r:FLUID_RADIUS_DEFAULT;}
+// 47.z distinguishes legacy exports from an explicit zero or negative gravity.
+float3 fluidGravityOf(float4 row){return float3(0,-9.81,0)*(row.z>.5?row.x:1);}
 // Seconds a stream particle lives; each bank re-emits its slots once per lifetime.
 // nhd-pick: the runtime value comes from $fluid_emitter_lifetime_N through
 // Slots.hlsl slotLifetime() (IniParams[51]/[52]); 0 / an unwritten lane falls back

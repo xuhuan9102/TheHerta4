@@ -76,14 +76,3 @@ float adhesionChance(float3 velocity,float3 normal){
  return .75*(1-smoothstep(.15,.50,incidence))*smoothstep(.08,.20,speed);
 }
 static const float ADHESION_LIFETIME=1.6;
-// Preserve the slow terminal creep, but relax toward it gradually (8/s).
-// Exact integration of dv/dt = 8 * (terminal - tangential velocity).
-void advanceAdhesion(float3 velocity,float3 normal,float dt,out float3 nextVelocity,out float3 displacement){
- float3 tangent=velocity-normal*dot(velocity,normal);
- float3 gravity=float3(0,-9.81,0);
- float3 terminal=(gravity-normal*dot(gravity,normal))*(.35/18);
- const float drag=8;
- float decay=exp(-drag*dt);
- nextVelocity=terminal+(tangent-terminal)*decay;
- displacement=terminal*dt+(tangent-terminal)*((1-decay)/drag);
-}

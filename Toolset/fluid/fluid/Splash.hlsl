@@ -45,7 +45,16 @@ float peripheralSpray(float baseline,float drive){
  return lerp(baseline,.5,1-smoothstep(.28,1.69,drive));
 }
 bool adhesionEvent(CollisionEvent e){
- return random01((uint)e.incoming.w&0xffffu,211)<adhesionChance(e.incoming.xyz,e.normalRadius.xyz);
+ return runoffSurface(e.normalRadius.xyz) || random01((uint)e.incoming.w&0xffffu,211)<adhesionChance(e.incoming.xyz,e.normalRadius.xyz);
+}
+// Integrate tangent acceleration and linear drag over the full frame.
+void advanceSurfaceFlow(float3 velocity,float3 normal,float dt,float3 acceleration,float drag,
+                        out float3 nextVelocity,out float3 displacement){
+ float3 tangent=velocity-normal*dot(velocity,normal);
+ float3 terminal=(acceleration-normal*dot(acceleration,normal))/drag;
+ float blend=1-exp(-drag*dt);
+ nextVelocity=lerp(tangent,terminal,blend);
+ displacement=terminal*dt+(tangent-terminal)*(blend/drag);
 }
 void beginFloorPuddle(inout FluidParticle p,float3 normal){
  p.velocityAlive.xyz-=normal*dot(p.velocityAlive.xyz,normal);
@@ -88,12 +97,14 @@ void main(uint3 id:SV_DispatchThreadID){
    float3 from=p.positionAge.xyz+shift;
    float radius=fluidRadiusOf(IniParams[44])*p.densityBirth.z;
    bool puddle=floorPuddle(p.densityBirth.w);
-   bool attached=p.predictedLambda.w>.5;
+   bool wasAttached=p.predictedLambda.w>.5,attached=wasAttached;
+   float3 gravity=fluidGravityOf(IniParams[47]);
    float3 velocity=p.velocityAlive.xyz,to=from;
    if(puddle){
     float3 oldNormal=p.predictedLambda.xyz,displacement;
     float oldHeight=puddleHalfHeight(radius,p.densityBirth.x);
-    advanceAdhesion(velocity,oldNormal,dt,velocity,displacement);
+    // A pooled film creeps slowly even on a sloping floor.
+    advanceSurfaceFlow(velocity,oldNormal,dt,gravity*(.35*8/18),8,velocity,displacement);
     float targetSpread=1-smoothstep(.03,PUDDLE_ENTRY_SPEED,length(velocity));
     p.densityBirth.x=lerp(p.densityBirth.x,max(p.densityBirth.x,targetSpread),1-exp(-5*dt));
     float height=puddleHalfHeight(radius,p.densityBirth.x);
@@ -142,7 +153,8 @@ void main(uint3 id:SV_DispatchThreadID){
       }
      }
     }
-    advanceAdhesion(velocity,oldNormal,dt,velocity,displacement);
+    float drag=runoffSurface(oldNormal)?8:4;
+    advanceSurfaceFlow(velocity,oldNormal,dt,gravity,drag,velocity,displacement);
     to=from+displacement;
     float3 surfacePoint,normal;
     bool found=screenSurface(owner,to,surfacePoint,normal);
@@ -160,9 +172,14 @@ void main(uint3 id:SV_DispatchThreadID){
     }else{
      attached=false;p.predictedLambda=0;
     }
-   }else{
-    velocity=(velocity+float3(0,-9.81,0)*dt)/(1+.8*dt);
-    to=from+velocity*dt;
+   }
+   if(!attached){
+    // Reuse the step's displacement when leaving a surface, so a drop can
+    // land on a floor meeting the wall during this same step.
+    if(!wasAttached){
+     velocity=(velocity+gravity*dt)/(1+.8*dt);
+     to=from+velocity*dt;
+    }
     float3 contactPoint,normal;
     if(collideFluid(owner,from,to,velocity,radius,contactPoint,normal)){
      uint seed=asuint(p.densityBirth.y)^(i*747796405u);
@@ -172,16 +189,17 @@ void main(uint3 id:SV_DispatchThreadID){
       velocity=bounced-normal*dot(bounced,normal);
       p.velocityAlive.xyz=velocity;beginFloorPuddle(p,normal);
       puddle=true;attached=true;
-     }else if(random01(seed,213)<adhesionChance(velocity,normal)){
+     }else if(runoffSurface(normal) || random01(seed,213)<adhesionChance(velocity,normal)){
       // Preserve incident tangential momentum; viscous drag acts over time.
       velocity-=normal*dot(velocity,normal);
-      p.predictedLambda=float4(normal,adhesionContactMode(owner,contactPoint,normal));p.densityBirth.w=4;attached=true;
+      p.predictedLambda=float4(normal,adhesionContactMode(owner,contactPoint,normal));
+      p.densityBirth.x=0;p.densityBirth.w=4;attached=true;
      }else{
       float vn=dot(velocity,normal);velocity=(velocity-normal*vn)*.65-normal*vn*.24;
       p.densityBirth.x+=1;
      }
      to=contactPoint+normal*.0001;
-    }else if(p.densityBirth.w>3.5 && sweptBySurface(owner,to,velocity,radius,contactPoint,normal)){
+    }else if(!wasAttached && p.densityBirth.w>3.5 && sweptBySurface(owner,to,velocity,radius,contactPoint,normal)){
      // Only droplets that were on the body: a fresh splash passing just
      // behind a nearer surface must not be pulled onto its front.
      velocity-=normal*dot(velocity,normal);
@@ -189,8 +207,10 @@ void main(uint3 id:SV_DispatchThreadID){
      to=contactPoint;
     }
    }
-   p.positionAge=float4(to,p.positionAge.w+dt);p.velocityAlive.xyz=velocity;
-   // Retained droplets must survive slow creep; detached ones keep the usual rules.
+   // Wall runoff ages at half speed while it stays in contact.
+   bool onWall=attached && !puddle && runoffSurface(p.predictedLambda.xyz);
+   p.positionAge=float4(to,p.positionAge.w+(onWall?.5:1)*dt);p.velocityAlive.xyz=velocity;
+   // Keep runoff alive after it leaves the wall so it can reach the floor.
    bool retained=p.densityBirth.w>3.5;
    float lifetime=puddle?PUDDLE_LIFETIME:(retained?ADHESION_LIFETIME:.42);
    if(p.positionAge.w>lifetime||(!attached&&(p.densityBirth.x>2||(!retained&&length(velocity)<.12)))||length(to)>6||to.y< -4||!all(isfinite(to))||!all(isfinite(velocity)))p.velocityAlive.w=0;

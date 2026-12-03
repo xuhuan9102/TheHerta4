@@ -134,14 +134,11 @@ Varying main(uint id:SV_VertexID){
  // 合成端用 r/alpha/1e5 解出「按厚度加权的类别均值」，再取整 —— 这样两类叠加
  // 不会出现「红+蓝=品红」，只会归到占多数的那一类。
  if(IniParams[63].x>.5){
-  // 类别码要看**真实取值**：Splash 里 w=2 空中子滴、w=3 水洼转移、w=4 地面水洼
-  // （`floorPuddle(w)` 只认 4）。早先把 `w>=2` 全算成「碰撞次生」⇒ 水洼转移的粒子
-  // 被画成黄点，水洼池每帧补位就闪——这就是「黄点一直闪」。
   float _id;
   if(!primary){
-   if(floorPuddle(p.densityBirth.w) || p.densityBirth.w>2.5)_id=5;   // 紫=地面水洼（w=4 / w=3 转移）
-   else if(p.predictedLambda.w>1.5)_id=6;                            // 青=附着
-   else if(p.densityBirth.w>=1.5)_id=4;                              // 黄=空中碰撞次生（w=2）
+   if(puddle)_id=5;                                                // 紫=地面水洼
+   else if(p.predictedLambda.w>.5)_id=6;                           // 青=附着
+   else if(p.densityBirth.w==2 || p.densityBirth.w==4)_id=4;        // 黄=空中碰撞次生
    else _id=3;                                                       // 蓝=喷口雾化
   }else{
    _id=(p.positionAge.w<0.02)?1:2;                                   // 红=出生帧 / 橙=主粒子其它

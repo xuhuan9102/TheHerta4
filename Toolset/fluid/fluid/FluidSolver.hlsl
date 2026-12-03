@@ -27,18 +27,11 @@ RWStructuredBuffer<JetGuide> jetGuide:register(u7);
 // nhd-pick: IniParams[47].y overrides viscosity; <=0 keeps the profile value.
 #define NU ((IniParams[47].y>0)?IniParams[47].y:PARAM.w)
 #include "Collision.hlsl"
+#include "Puddle.hlsl"
 RWStructuredBuffer<CollisionEvent> collisionEvents:register(u2);
 RWBuffer<uint> collisionCounter:register(u3);
 static const uint N=PRIMARY_COUNT;
 static const float PI=3.14159265359;
-static const float3 G=float3(0,-9.81,0);
-// nhd-pick: IniParams[47].x scales gravity (1 = reference 9.81 m/s^2).
-// 负值 = 反重力（火焰/蒸汽往上飘）。
-// nhd-pick: .z is the sentinel (Probe.ini writes z47 = 1 with x47). Without it,
-// a panel value of 0 and "an old mod never wrote 47.x" are indistinguishable --
-// both read 0 -- so 0 silently fell back to full gravity. With the sentinel the
-// value is used verbatim: 0 = no gravity at all, negatives = anti-gravity.
-#define GSCALE (IniParams[47].z>.5 ? IniParams[47].x : 1.0)
 float poly6(float r2){float h2=H*H;if(r2>=h2)return 0;float q=1-r2/h2;return 315.0/(64*PI*H*H*H)*q*q*q;}
 float3 gradient(float3 d){float r=length(d);if(r<1e-7||r>=H)return 0;float q=1-r/H;return -45.0/(PI*H*H*H*H)*q*q*d/r;}
 float laplacian(float r){return r<H?45.0/(PI*H*H*H*H*H)*(1-r/H):0;}
@@ -269,7 +262,7 @@ void simulateParticle(uint i,uint slot,uint lane){
   // Inherit motion at birth; backdate the moving socket to the birth instant.
   origin-=inherited*age;
   launch+=inherited;
-  float3 gravity=G*GSCALE*jetGravityScale(nozzle.speed,0);
+  float3 gravity=fluidGravityOf(IniParams[47])*jetGravityScale(nozzle.speed,0);
   float3 position=origin+launch*age+.5*gravity*age*age;
   float3 velocity=launch+gravity*age;
   JetGuide guide;
@@ -291,7 +284,7 @@ void simulateParticle(uint i,uint slot,uint lane){
  }else{
   p.positionAge.xyz+=shift;p.positionAge.w=age;
   float launchSpeed=storedLaunchSpeed(p.densityBirth.w);
-  float3 gravity=G*GSCALE*jetGravityScale(launchSpeed,p.densityBirth.z);
+  float3 gravity=fluidGravityOf(IniParams[47])*jetGravityScale(launchSpeed,p.densityBirth.z);
   if(trickle)gravity*=.5;
   // Force fields ride this numeric step only; the guided and released paths
   // below are closed form in age and cannot carry an arbitrary force.
@@ -316,15 +309,16 @@ void simulateParticle(uint i,uint slot,uint lane){
    // neighbor solve is allowed to turn dispersed parcels back into a core.
    float3 releasedVelocity=focusMomentum[i].xyz;
    float3 ffFree=forceFieldAccel(slot,guide.originBirth.xyz+releasedVelocity*age);
-   float3 ballisticPosition=guide.originBirth.xyz+releasedVelocity*age+.5*(G*GSCALE+ffFree)*age*age;
+   float3 gravity=fluidGravityOf(IniParams[47]);
+   float3 ballisticPosition=guide.originBirth.xyz+releasedVelocity*age+.5*(gravity+ffFree)*age*age;
    p.predictedLambda=float4(ballisticPosition,0);
-   p.velocityAlive.xyz=releasedVelocity+G*GSCALE*age;
+   p.velocityAlive.xyz=releasedVelocity+gravity*age;
    p.densityBirth.z=length(ballisticPosition-guide.originBirth.xyz);
   }else if(guide.carrierAmount.w>.001){
    float focusDistance=sheetFocusDistance(guide.carrierAmount.w);
    if(birth || p.densityBirth.z<focusDistance){
     float3 position,velocity;float travel;
-    float3 gravity=G*GSCALE*jetGravityScale(guide.axisSpeed.w,0);
+    float3 gravity=fluidGravityOf(IniParams[47])*jetGravityScale(guide.axisSpeed.w,0);
     evaluateJetGuide(guide,age,focusDistance,gravity,position,velocity,travel);
     // 力场在聚焦段也要生效：这一支是闭式解，绕过了数值积分，所以按
     // "这段时间的常加速度"补偿位移与速度（与自由弹道分支的语义一致）。
@@ -333,7 +327,7 @@ void simulateParticle(uint i,uint slot,uint lane){
     velocity+=ffFocus*age;
     p.predictedLambda=float4(position,0);p.velocityAlive.xyz=velocity;p.densityBirth.z=travel;
    }else{
-    float3 gravity=G*GSCALE*jetGravityScale(guide.axisSpeed.w,p.densityBirth.z);
+    float3 gravity=fluidGravityOf(IniParams[47])*jetGravityScale(guide.axisSpeed.w,p.densityBirth.z);
     gravity+=forceFieldAccel(slot,p.positionAge.xyz);
     p.velocityAlive.xyz+=gravity*DT;
     p.predictedLambda=float4(p.positionAge.xyz+p.velocityAlive.xyz*DT,0);
@@ -397,7 +391,7 @@ void simulateParticle(uint i,uint slot,uint lane){
   velocity=(p.predictedLambda.xyz-p.positionAge.xyz)/DT;
   float launchSpeed=storedLaunchSpeed(p.densityBirth.w);
   focusDistance=sheetFocusDistance(frozenSheet.w);
-  float3 gravity=G*GSCALE*jetGravityScale(launchSpeed,p.densityBirth.z);
+  float3 gravity=fluidGravityOf(IniParams[47])*jetGravityScale(launchSpeed,p.densityBirth.z);
   gravity+=forceFieldAccel(slot,p.positionAge.xyz);
   ballisticVelocity=p.velocityAlive.xyz+gravity*DT;
   float predictedTravel=p.densityBirth.z+length(ballisticVelocity*DT);
@@ -487,7 +481,8 @@ void simulateParticle(uint i,uint slot,uint lane){
    // 用秒而不是帧：帧率与子步数都不影响「刚诞生那几帧不溅」。
    float splashMinAge=(IniParams[62].y>.5)?IniParams[62].x:0.167;
    if(p.positionAge.w<splashMinAge)impact=0;
-   if(emitterSplashEnabled(slotEmitterId(slot)) && (impact>.15 || (impact>0 && adhesionChance(velocity,normal)>.001))){
+   if(emitterSplashEnabled(slotEmitterId(slot)) && (impact>.15 ||
+      (impact>0 && (runoffSurface(normal) || adhesionChance(velocity,normal)>.001)))){
     // Impact coherence comes from nearby parcels on the same moving path,
     // not from the selected strength. Dispersed rain therefore splashes less.
     float alignedSupport=0;

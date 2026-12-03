@@ -26,7 +26,7 @@ MASS = 0.0000213333
 RHO = 1000.0
 #: 运动黏度。``Probe.ini:419`` 第四分量。
 NU = 1e-6
-#: 重力。参考实现是 ``FluidSolver.hlsl:33`` 的 ``G = float3(0,-9.81,0)``——
+#: 重力。参考实现是 ``ParticleConfig.hlsl`` 的 ``fluidGravityOf``。
 #: 那是 Unity 的 **Y 向上**坐标系。Blender 是 **Z 向上**，所以这里把同一个 9.81
 #: 放到 Z 轴上。移植时没换轴的话，粒子会朝侧面掉、而地面判定（``ground_z``
 #: 读的是 ``pred[:,2]``）永远不触发：实测帧 89 的最低点是 z=1.112，
@@ -34,8 +34,6 @@ NU = 1e-6
 GRAVITY = np.array([0.0, 0.0, -9.81], dtype=np.float32)
 #: 粒子半径，用于碰撞与渲染尺寸。``ParticleConfig.hlsl`` 的 FLUID_RADIUS。
 FLUID_RADIUS = 0.0028
-#: 贴地滑动时的切向重力缩放。``fluid/Collision.hlsl:61`` 的 ``9.81*(0.35/18)``。
-#: 参考实现把它乘在切向重力上，让水顺着斜面向下溜。
 # nhd-pick: 面板可调，和 game 侧 IniParams[47].x/.y 一一对应
 _GRAVITY_SCALE = 1.0
 #: 这次模拟用的是谁给的重力：``"explicit"`` = 调用过 set_physics；``"default"`` = 模块默认值。
@@ -57,8 +55,7 @@ def _nu():
 def set_physics(gravity_scale=None, viscosity=None):
     """设置重力倍率与粘度覆盖值。
 
-    ``None`` = 不改（保持上一次的值）；``0`` = **真的零重力**（与修后的游戏
-    ``GSCALE`` 同义：0 是合法值，不是「用默认」—— 这一行以前写错了）。
+    ``None`` 保持上一次的值。与游戏里的 ``fluidGravityOf`` 一样，``0`` 表示零重力。
     粘度同理：``<=0`` 表示沿用 profile 里的值（那个 0 语义是有意的）。
     """
     global _GRAVITY_SCALE, _VISCOSITY_OVERRIDE, _PHYSICS_SOURCE
@@ -70,9 +67,6 @@ def set_physics(gravity_scale=None, viscosity=None):
         _PHYSICS_SOURCE = "explicit"
 
 
-TANGENT_GRAVITY_SCALE = 0.35 / 18.0
-#: 贴地滑动的速度衰减。``fluid/Collision.hlsl:69`` 的 ``drag = 8``。
-SURFACE_DRAG = 8.0
 #: 粒子寿命（秒）。``FluidSolver.hlsl:58`` 的 lifetime。
 #: 粒子寿命（秒）。
 #:
@@ -410,12 +404,12 @@ def visual_scale(level):
     return 0.75 + 0.25 * float(_smoothstep(0.28, 1.69, slot_drive(level)))
 
 
-#: 来源: Puddle.hlsl:4  ``PUDDLE_ENTRY_SPEED``（nhd-pick 改成"任何撞击都留水洼"，旧值 .25）
+#: 来源: Puddle.hlsl 的 ``PUDDLE_ENTRY_SPEED``。
 PUDDLE_ENTRY_SPEED = 6.0
 #: 来源: Puddle.hlsl:5
 PUDDLE_LIFETIME = 2.4
-#: 来源: Puddle.hlsl:7  ``PUDDLE_MIN_UP``（旧值 .70710678）
-PUDDLE_MIN_UP = -1.0
+#: 来源: Puddle.hlsl 的 ``PUDDLE_MIN_UP``，只在坡度不超过 45° 的朝上表面形成水洼。
+PUDDLE_MIN_UP = 0.70710678
 
 
 def puddle_width(spread):
