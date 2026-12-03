@@ -20,14 +20,36 @@ _EFMI_TTL_DRAW_ARG_RE = re.compile(
     r"\$\\EFMITTL\\(count|first)\s*=\s*(\d+)\s*(?:;.*)?", re.IGNORECASE
 )
 _MESH_ANCHOR_RE = re.compile(r"\[mesh:[^\]]+\]", re.IGNORECASE)
+_DRAG_DRAW_HOOKS = {
+    "; --- ssmt cloth draw end ---": "; --- ssmt cloth draw begin ---",
+    "; --- ssmt tear end ---": "; --- ssmt tear begin ---",
+}
+_DRAG_VISIBILITY_RE = re.compile(r"\$ssmtdrag_objvis_[^\s=]+\s*=\s*1\s*(?:;.*)?", re.IGNORECASE)
+_FLUID_DRAW_HOOK_END = re.compile(r"; nhd-pick (\d+) end")
 
 
-def _read_draw_arguments(lines, line_index, block_start_index, pattern, keys):
+def _read_draw_arguments(lines, line_index, block_start_index, pattern, keys, *, generated_hooks=False):
     values = {}
+    hook_begin = ""
     for index in range(line_index - 1, block_start_index - 1, -1):
         stripped = str(lines[index] or "").strip()
         if _MESH_ANCHOR_RE.search(stripped):
             break
+        folded = stripped.casefold()
+        if hook_begin:
+            if folded == hook_begin:
+                hook_begin = ""
+            elif pattern.fullmatch(stripped) or folded == r"run = commandlist\ttl\draw":
+                break
+            continue
+        if generated_hooks and folded in _DRAG_DRAW_HOOKS:
+            hook_begin = _DRAG_DRAW_HOOKS[folded]
+            continue
+        if generated_hooks and (fluid_hook := _FLUID_DRAW_HOOK_END.fullmatch(folded)):
+            hook_begin = f"; nhd-pick {fluid_hook[1]} begin"
+            continue
+        if generated_hooks and _DRAG_VISIBILITY_RE.fullmatch(stripped):
+            continue
         if not stripped or stripped.startswith((";", "//")):
             continue
         match = pattern.fullmatch(stripped)
@@ -48,7 +70,8 @@ def parse_ttl_draw_args(lines, line_index, block_start_index=0):
 
 def parse_ttl_draw_call(lines, line_index, block_start_index=0):
     """返回 TTLib 参数组的位置及绘制参数。"""
-    return _read_draw_arguments(lines, line_index, block_start_index, _TTL_DRAW_ARG_RE, ('1', '2', '3'))
+    return _read_draw_arguments(lines, line_index, block_start_index, _TTL_DRAW_ARG_RE, ('1', '2', '3'),
+                                generated_hooks=True)
 
 
 def parse_efmi_ttl_draw_call(lines, line_index, block_start_index=0):

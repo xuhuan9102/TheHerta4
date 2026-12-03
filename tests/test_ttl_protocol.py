@@ -27,6 +27,31 @@ class ParseTtlDrawArgsTests(unittest.TestCase):
         ]
         self.assertIsNone(parse_ttl_draw_args(lines, 5))
 
+    def test_reads_params_across_generated_cloth_and_tear_hooks(self):
+        lines = [
+            r"$\TTL\_1 = 8880",
+            r"$\TTL\_2 = 62316",
+            r"$\TTL\_3 = 0",
+            "$ssmtdrag_objvis_RobinStress_1 = 1",
+            "; --- SSMT CLOTH DRAW BEGIN ---",
+            "run = CommandListSSMTClothPublish_e7d37ae7_RobinStress",
+            "; --- SSMT CLOTH DRAW END ---",
+            "; --- SSMT TEAR BEGIN ---",
+            "if $ssmtdragtear_ready_RobinStress == 1",
+            "    run = CommandListDragTearTTLBind_e7d37ae7P0M2_RobinStress",
+            "endif",
+            "; --- SSMT TEAR END ---",
+            "; nhd-pick 2 begin",
+            "if $fluid_emit_2 > 0.5",
+            r"    run = CommandList\Fluid_Mod_a\CaptureSurface",
+            "endif",
+            "; nhd-pick 2 end",
+            r"run = CommandList\TTL\Draw",
+        ]
+        self.assertEqual(parse_ttl_draw_args(lines, len(lines) - 1), (8880, 62316, 0))
+        lines[7] = "; unknown block"
+        self.assertIsNone(parse_ttl_draw_args(lines, len(lines) - 1))
+
     def test_rejects_non_positive_count(self):
         lines = [
             "$\\TTL\\_1 = 0",
