@@ -27,6 +27,14 @@ try:
 except ImportError:
     def resolve_keyswap_key(sections, section_name, requested_key, log_prefix=""):
         return requested_key
+try:
+    # 材质切换块的归属标记（定义在材质转资源里）。纯 Python 测试宿主装载的假模块
+    # 没有这个属性，退化成同一正则，标记判定口径保持一致。
+    from .node_postprocess_material import _MATSWITCH_MARKER_RE as MATSWITCH_MARKER_RE
+except ImportError:  # pragma: no cover - 分支由测试装载方式决定
+    MATSWITCH_MARKER_RE = re.compile(
+        r"^;\s*@@MATSWITCH:(?P<ns>[0-9A-Za-z_]+):(?P<var>[^:\s]+):(?P<kind>begin|end)$"
+    )
 try:  # pragma: no cover - 纯文件装载的测试宿主可能没有 common 包
     from ..common.texture_export_plan import TextureExportPlan
 except ImportError:  # pragma: no cover
@@ -2587,7 +2595,8 @@ class SSMTNode_PostProcess_CustomMaterialAssign(SSMTNode_PostProcess_MaterialBas
                 break
             lines[insert_at:insert_at] = default_block
 
-    def _strip_generated_material_lines(self, lines, preserved_ps_slots=None):
+    def _strip_generated_material_lines(self, lines, preserved_ps_slots=None, *,
+                                        section_name="", ini_path=""):
         """先移除上一轮写入的恢复块，再交给材质转资源清理常规生成行。"""
         cleaned = []
         skipping_restore_block = False
@@ -2604,6 +2613,8 @@ class SSMTNode_PostProcess_CustomMaterialAssign(SSMTNode_PostProcess_MaterialBas
         return super()._strip_generated_material_lines(
             cleaned,
             preserved_ps_slots=preserved_ps_slots,
+            section_name=section_name,
+            ini_path=ini_path,
         )
 
     def _move_top_level_targets_to_end(self, lines):
@@ -2859,6 +2870,46 @@ class SSMTNode_PostProcess_CustomMaterialAssign(SSMTNode_PostProcess_MaterialBas
                 return False
         return True
 
+    @staticmethod
+    def _matswitch_markers_cross_slices(body, unit_starts):
+        """成对标记是否被单元边界切开（切了就会拆出半对标记）。
+
+        同时覆盖「一半标记在 preamble、一半在单元」的情况：preamble 会被复制到
+        两个块里，标记随之成对翻倍，同样判定为不安全。
+        """
+        if not body:
+            return False
+        starts = sorted(set(int(start) for start in unit_starts))
+        if not starts:
+            return False
+
+        def slice_of(index):
+            position = 0
+            for order, start in enumerate(starts):
+                if index >= start:
+                    position = order + 1
+            return -1 if index < starts[0] else position
+
+        open_slices = []
+        for index, line in enumerate(body):
+            marker = MATSWITCH_MARKER_RE.match(str(line or "").strip())
+            if not marker:
+                continue
+            where = slice_of(index)
+            if where < 0:
+                # preamble 里的标记会被整段复制到每个拆分块：成对出现即不安全。
+                return True
+            if marker.group("kind") == "begin":
+                open_slices.append((where, marker.group("ns"), marker.group("var")))
+                continue
+            for position, (begin_slice, begin_ns, begin_var) in enumerate(open_slices):
+                if begin_ns == marker.group("ns") and begin_var == marker.group("var"):
+                    if begin_slice != where:
+                        return True
+                    open_slices.pop(position)
+                    break
+        return bool(open_slices)
+
     def _split_if_block_lines(self, block_lines):
         """尝试把一个顶层 if 块拆成「非目标块 + 目标块」两段行。
 
@@ -2895,6 +2946,13 @@ class SSMTNode_PostProcess_CustomMaterialAssign(SSMTNode_PostProcess_MaterialBas
         preamble = body[:unit_starts[0]]
         if not self._split_preamble_is_safe(preamble):
             self._warn_skip_if_split("if 块内 mesh 之前有不可安全复制的命令")
+            return None
+
+        # 材质切换块的成对标记必须落在同一个单元里：拆块是「复制 if 头 / endif」
+        # 再按单元切片，标记被切到两边就会出现两个 begin 一个 end（或反之），
+        # 下次重导出配对失败。跨切片的标记块一律放弃拆分（保持原结构）。
+        if self._matswitch_markers_cross_slices(body, unit_starts):
+            self._warn_skip_if_split("if 块内的材质切换标记跨 mesh 单元")
             return None
 
         # 单元区间必须首尾相接：``iter_draw_units`` 的第 5 条边界会让「单元内已经

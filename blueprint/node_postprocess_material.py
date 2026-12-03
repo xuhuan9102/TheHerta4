@@ -61,6 +61,107 @@ _EXPORT_MESH_SUFFIX_RE = re.compile(
 # 标记只剩兼容用途：老工程文件里残留的组仍由 _strip_ttl_groups 摘走。
 _TTL_GROUP_MARKER = "; [SSMT-TTL] {}"
 _TTL_GROUP_END = "; [/SSMT-TTL]"
+# ── 材质切换块的归属标记 ─────────────────────────────────────────────
+# 本节点写出的每一个 ``if <切换变量> == N … endif`` 块都用自己的成对标记包起来：
+# ``; @@MATSWITCH:<ns>:<var>:begin`` / ``; @@MATSWITCH:<ns>:<var>:end``。
+# 重导出时只认成对标记（深度配对），不再按「变量名 + 编号 ≥ 起始号」猜归属——
+# 那条启发式会把作者手写、或别的节点写的同号段块当成旧产物删掉。
+_MATSWITCH_MARKER_RE = re.compile(
+    r"^;\s*@@MATSWITCH:(?P<ns>[0-9A-Za-z_]+):(?P<var>[^:\s]+):(?P<kind>begin|end)$"
+)
+#: 透明段重建的接收段名前缀：只有落进这些段的不配平才算「透明段搬移」。
+_TRANSPARENCY_SECTION_PREFIX = "customshadertransparencycloth"
+
+
+def _is_transparency_section(section_name):
+    """段名是不是透明段重建的接收端（``[CustomShaderTransparencyCloth…]``）。"""
+    text = str(section_name or "").strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    return text.strip().casefold().startswith(_TRANSPARENCY_SECTION_PREFIX)
+
+
+def _matswitch_marker_line(kind, namespace, variable):
+    return f"; @@MATSWITCH:{namespace}:{variable}:{kind}"
+
+
+def _matswitch_marker_identity(node):
+    """节点实例的稳定命名空间：蓝图树名 + 节点名（同一节点重复导出必须不变）。
+
+    不用内存地址/随机数：那两个每次导出都会变，标记就永远配不上上次写下的块。
+    """
+    tree_name = str(getattr(getattr(node, "id_data", None), "name", "") or "")
+    node_name = str(getattr(node, "name", "") or "")
+    raw = f"{tree_name}/{node_name}"
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+    slug = re.sub(r"[^0-9A-Za-z_]", "_", raw).strip("_")[:32]
+    return f"{slug}_{digest}" if slug else digest
+
+
+class MaterialSwitchMarkerError(ValueError):
+    """材质切换块的归属标记不配平 / 配对错位。点名文件、段名、变量后抛给导出器。"""
+
+    def __init__(self, reason, ini_path="", section_name="", variable=""):
+        self.reason = str(reason)
+        self.ini_path = str(ini_path or "")
+        self.section_name = str(section_name or "")
+        self.variable = str(variable or "")
+        super().__init__(
+            f"材质切换块标记错误：{self.reason}｜文件={self.ini_path or '<未提供>'}"
+            f"｜段={self.section_name or '<未提供>'}｜变量={self.variable or '<未提供>'}"
+        )
+
+
+def _register_matswitch_namespaces(seen, warned, namespaces, node_name, instance_key,
+                                   report=None, round_instances=None):
+    """登记本节点本轮要用的 ``<ns>``；同一 ns 已被**别的实例**用过就告警（不阻断）。
+
+    ``seen``: ``{ns: {实例键: 节点名}}``，调用方按「导出会话」持有。
+    ``warned``: ``{ns: {已告警过的实例键}}``，**只在本次导出内有效**（每轮清空）。
+    ``instance_key``: 运行期实例标识（``id(node)``），**仅用于告警去重，永不写入 ini**。
+    ``round_instances``: 本次导出已登记过的实例键集合；同一实例再次出现 = 新一轮导出，
+    此时先清空 ``seen`` / ``warned``，保证上一轮的条目不会让本轮误报。
+
+    检测范围限定在「同一导出会话内见到的材质节点」，不扫全树其它节点类型。
+    """
+    def emit(message):
+        print(message)
+        if callable(report):
+            try:
+                report({"WARNING"}, message)
+            except Exception:
+                pass
+
+    def label_of(names):
+        counts = OrderedDict()
+        for name in names:
+            counts[name] = counts.get(name, 0) + 1
+        return " / ".join(
+            name if count == 1 else f"{name} ×{count}" for name, count in counts.items()
+        )
+
+    if round_instances is not None:
+        if instance_key in round_instances:
+            # 同一实例又进来 = 上一次导出已结束，开新一轮：清掉上轮登记与告警记录。
+            seen.clear()
+            warned.clear()
+            round_instances.clear()
+        round_instances.add(instance_key)
+
+    name = str(node_name)
+    for namespace in sorted(namespaces):
+        owners = seen.setdefault(namespace, {})
+        reported = warned.setdefault(namespace, set())
+        if owners and instance_key not in reported:
+            reported.add(instance_key)
+            emit(
+                f"[MaterialToResource][WARN] 同名节点共用命名空间：{namespace}"
+                f"（节点 {label_of(list(owners.values()) + [name])}），"
+                f"导出会互相覆盖块"
+            )
+        owners[instance_key] = name
+
+
 # 旧版注释掉的原绘制行：块里没有别的绘制行时，这一行的数字就是唯一来源。
 _TTL_DRAW_TAKEN_PREFIX = "; [SSMT TTL 已接管] "
 _TTL_DRAW_TAKEN_RE = re.compile(r"^;\s*\[SSMT TTL 已接管\]", re.IGNORECASE)
@@ -537,6 +638,10 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
     """
     TRANSPARENCY_SECTION_MARKER = ";MARK:CustomShaderTransparency----------------------------------------------------------"
 
+    #: 同名节点共用 <ns> 的检测容器：导出会话键 → {"seen": {ns: [节点名]}, "warned": {ns}}。
+    #: 类级（跨节点实例共享）；键里带树名 + 导出目录，跨导出互不串味。
+    _matswitch_export_sessions = {}
+
     @staticmethod
     def _parse_ini_content(content):
         preamble_lines = []
@@ -587,6 +692,291 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
             new_content.append(preserved_tail_content)
 
         return "\n".join(new_content)
+
+    # ── 落盘前自校验（R3）───────────────────────────────────────────────
+    @staticmethod
+    def _scan_ini_if_balance(lines, own_namespace=""):
+        """返回 (if 数, endif 数, 最深负深度, 自有标记块内的 $swapkey 门控数, 总门控数)。"""
+        depth = 0
+        worst = 0
+        if_count = endif_count = 0
+        gate_total = own_gate = 0
+        own_depth = 0
+        for raw in lines:
+            stripped = str(raw).strip()
+            marker = _MATSWITCH_MARKER_RE.match(stripped)
+            if marker:
+                if marker.group("ns") == own_namespace:
+                    own_depth += 1 if marker.group("kind") == "begin" else -1
+                continue
+            lowered = stripped.casefold()
+            if lowered.startswith("if ") or lowered.startswith("if("):
+                if_count += 1
+                depth += 1
+                if "$swapkey" in lowered:
+                    gate_total += 1
+                    if own_depth > 0:
+                        own_gate += 1
+            elif lowered == "endif":
+                endif_count += 1
+                depth -= 1
+                worst = min(worst, depth)
+        return if_count, endif_count, worst, own_gate, gate_total
+
+    @classmethod
+    def _gate_stats_by_section(cls, content, own_namespace=""):
+        """按段统计 if/endif 与 $swapkey 门控数；键为段名，``__preamble__`` 为段外。"""
+        _preamble, sections = cls._parse_ini_content(content)
+        stats = {}
+        for name, lines in sections.items():
+            stats[str(name)] = cls._scan_ini_if_balance(lines, own_namespace)
+        return stats
+
+    def _guard_material_switch_rewrite(self, ini_file, before_content, after_content):
+        """落盘前自校验（R3）。
+
+        **R3 不保证段级完整，只保证「全文件净结构不减」+「任何段级搬移必须报警」。**
+
+        判据（只判新增/恶化）：
+
+        1. **全文件净差**：``|Σ(if - endif)|`` 不得比改前大 —— 硬门；变大即判死回滚。
+        2. **段级不配平**：
+           * 改前就坏（``before_diff != 0``）→ 只要求 ``|after_diff| <= |before_diff|``；
+           * 改前好、改后坏 → 只有「新增的不配平段**互相抵消**（净和 == 0）」才放过，
+             否则判死回滚。互相抵消的现实来源是本节点的**透明段重建**（整块 mesh 连同
+             ``if``/``endif`` 一起搬进 ``CustomShaderTransparencyCloth*`` 段），
+             这一段级不配平必须打 WARN 让人看见，不许静默。
+        3. **门控数**：只在改前配平的段上比；非自有标记块内的 ``$swapkey`` 门控行变少 → 判死回滚。
+
+        失败时把改前内容写回文件、保留 ``<ini>.matswitch-bak`` 再抛错；
+        成功路径由调用方删掉该备份。返回值是要打 WARN 的段：
+        ``(unbalanced, relocated)``，``unbalanced`` 元素为
+        ``(段名, if, endif, diff, kind)``，``kind`` 为 ``"input"``（改前就坏）或
+        ``"moved"``（改前好、改后坏但净和抵消，根因在透明段重建）；
+        ``relocated`` 元素为 ``(段名, 改后门控数, 改前门控数)``。
+        """
+        own_namespace = _matswitch_marker_identity(self)
+        backup_path = f"{ini_file}.matswitch-bak"
+        try:
+            with open(backup_path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(before_content)
+        except OSError:
+            pass
+
+        before = self._gate_stats_by_section(before_content, own_namespace)
+        after = self._gate_stats_by_section(after_content, own_namespace)
+
+        def rollback(reason, section, variable):
+            with open(ini_file, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(before_content)
+            raise MaterialSwitchMarkerError(
+                f"{reason}，已回滚到改前内容（备份 {os.path.basename(backup_path)}）",
+                ini_file, section, variable,
+            )
+
+        def diff_of(stats):
+            return stats[0] - stats[1]
+
+        before_total = sum(diff_of(stats) for stats in before.values())
+        after_total = sum(diff_of(stats) for stats in after.values())
+        if abs(after_total) > abs(before_total):
+            worst_section = max(
+                after.items(),
+                key=lambda item: abs(diff_of(item[1])),
+                default=("", (0, 0, 0, 0, 0)),
+            )[0]
+            rollback(
+                f"全文件 if/endif 净差从 {before_total:+d} 变成 {after_total:+d}",
+                worst_section, self._first_swapkey_var(after_content, worst_section),
+            )
+
+        unbalanced = []
+        relocated = []
+        moved_net = 0
+        for name, stats in after.items():
+            after_diff = diff_of(stats)
+            if after_diff == 0:
+                continue
+            before_stats = before.get(name)
+            before_diff = 0 if before_stats is None else diff_of(before_stats)
+            if before_diff != 0:
+                # 输入自身不配平：只要求不比改前更差。
+                if abs(after_diff) > abs(before_diff):
+                    rollback(
+                        f"段改前就不配平（if={before_stats[0]} endif={before_stats[1]} "
+                        f"差{before_diff:+d}），本节点又改得更差"
+                        f"（if={stats[0]} endif={stats[1]} 差{after_diff:+d}）",
+                        name, self._first_swapkey_var(after_content, name),
+                    )
+                unbalanced.append((name, stats[0], stats[1], after_diff, "input"))
+                continue
+            moved_net += after_diff
+            unbalanced.append((name, stats[0], stats[1], after_diff, "moved"))
+
+        if moved_net != 0:
+            name, if_count, endif_count, diff, _kind = next(
+                row for row in unbalanced if row[4] == "moved"
+            )
+            rollback(
+                f"本节点把结构改坏：新增不配平段净和 {moved_net:+d}（如 {name} "
+                f"if={if_count} endif={endif_count} 差{diff:+d}）",
+                name, self._first_swapkey_var(after_content, name),
+            )
+
+        # 门控数：先看全文件总量（透明段重建会把整块 if 连 mesh 一起搬进
+        # CustomShaderTransparencyCloth 段，单段数会掉但总量不变——那不是删除）。
+        gates_before = sum(stats[4] - stats[3] for stats in before.values())
+        gates_after = sum(stats[4] - stats[3] for stats in after.values())
+        gate_losses = []
+        for name, stats in before.items():
+            if diff_of(stats) != 0:
+                # 改前就不配平的段：不用门控数判死（避免二次误伤）。
+                continue
+            count = stats[4] - stats[3]
+            after_stats = after.get(name)
+            current = 0 if after_stats is None else after_stats[4] - after_stats[3]
+            if current < count:
+                gate_losses.append((name, count, current))
+        if gate_losses:
+            if gates_after < gates_before:
+                name, count, current = min(
+                    gate_losses, key=lambda row: row[2] - row[1]
+                )
+                rollback(
+                    f"非本节点标记块内的 $swapkey 门控行从 {count} 减到 {current}"
+                    f"（全文件 {gates_before}→{gates_after}）",
+                    name, self._first_swapkey_var(before_content, name),
+                )
+            # 全文件总量没少：门控被搬进别的段（含新建透明段），不是删除。
+            for name, count, current in gate_losses:
+                relocated.append((name, current, count))
+
+        return unbalanced, relocated
+
+    @classmethod
+    def _first_swapkey_var(cls, content, section_name):
+        for line in cls._parse_ini_content(content)[1].get(section_name, []):
+            match = re.search(r"\$\w+", str(line))
+            if match and "swapkey" in match.group(0).casefold():
+                return match.group(0)
+        return ""
+
+    def _warn_unbalanced_input_sections(self, ini_file, unbalanced, relocated=None):
+        """把「本节点跳过的校验」打到 stdout（进导出日志）+ report，责任方写清楚。
+
+        * ``kind == "input"``：段在**改前就**不配平（真实语料几乎不触发；只有自造的
+          不闭合样本会命中），只有这一支的文案才用「输入自身不配平」这个说法。
+        * ``kind == "moved"``：改前配平、改后不配平但全文件净差抵消 —— 责任方是
+          **本节点透明段重建**，文案点名透明路径，不得归因为输入。
+        * ``relocated``：门控行被透明段重建搬进 ``CustomShaderTransparencyCloth*`` 段
+          （全文件总量未变），同样点名透明路径。
+        """
+        relocated = list(relocated or [])
+        if not unbalanced and not relocated:
+            return
+        file_name = os.path.basename(str(ini_file))
+        report = getattr(self, "report", None)
+        high_rows = []
+
+        def emit(message):
+            print(message)
+            if callable(report):
+                try:
+                    report({"WARNING"}, message)
+                except Exception:
+                    pass
+
+        # 分级用「符号配对」：透明段重建是同一次搬移的两端——主段少了 endif（正差）、
+        # 透明段多了 endif（负差）。透明段的负差吸收等量的正差，被吸收的算普通 WARN；
+        # 吸收不掉的正差、以及非透明段的负差，才是异常形态（WARN-HIGH）。
+        # 不按行看段名：丽娜语料里主段那个 +1 正是透明段 −1 的另一端，按行会误报。
+        moved_rows = [row for row in unbalanced if row[4] == "moved"]
+        neg_rows = [row for row in moved_rows if row[3] < 0]
+        pos_rows = [row for row in moved_rows if row[3] > 0]
+        absorbed = sum(-row[3] for row in neg_rows if _is_transparency_section(row[0]))
+        warn_moved = []
+        high_moved = []
+        for row in pos_rows:
+            if row[3] <= absorbed:
+                absorbed -= row[3]
+                warn_moved.append(row)
+            else:
+                absorbed = 0
+                high_moved.append(row)
+        for row in neg_rows:
+            if _is_transparency_section(row[0]):
+                warn_moved.append(row)
+            else:
+                high_moved.append(row)
+
+        for name, if_count, endif_count, diff, kind in unbalanced:
+            if kind == "input":
+                emit(
+                    f"[MaterialToResource][WARN] 输入自身不配平：段={name} "
+                    f"if={if_count} endif={endif_count} 差{diff:+d}；"
+                    f"本节点已跳过该校验（文件 {file_name}）"
+                )
+                continue
+            row = (name, if_count, endif_count, diff, kind)
+            if row in warn_moved:
+                emit(
+                    f"[MaterialToResource][WARN] 本节点透明段重建导致跨段 if/endif 搬移："
+                    f"段={name} if={if_count} endif={endif_count} 差{diff:+d}；"
+                    f"全文件净差未变（非输入问题，根因在透明路径重建）（文件 {file_name}）"
+                )
+            else:
+                high_rows.append((name, if_count, endif_count, diff))
+                emit(
+                    f"[MaterialToResource][WARN-HIGH] 非透明段出现 if/endif 净增加："
+                    f"段={name} 差{diff:+d}（if={if_count} endif={endif_count}）；"
+                    f"本节点未判死，但这是异常形态（文件 {file_name}）"
+                )
+        for name, current, original in relocated:
+            emit(
+                f"[MaterialToResource][WARN] 本节点透明段重建把 $swapkey 门控行搬进 "
+                f"CustomShaderTransparencyCloth* 段：段={name} 门控 {original}→{current}；"
+                f"全文件总量未变，不是删除（文件 {file_name}）"
+            )
+        input_rows = [row for row in unbalanced if row[4] == "input"]
+        moved_rows = [row for row in unbalanced if row[4] == "moved"]
+        if input_rows:
+            print(
+                f"【材质转资源】输入自身不配平：共 {len(input_rows)} 段"
+                f"（文件 {file_name}），已跳过校验；"
+                + "；".join(f"{row[0]} 差{row[3]:+d}" for row in input_rows)
+            )
+        if moved_rows and warn_moved:
+            print(
+                f"【材质转资源】透明段重建导致段级 if/endif 搬移：共 {len(warn_moved)} 段"
+                f"（文件 {file_name}），全文件净差未变；"
+                + "；".join(f"{row[0]} 差{row[3]:+d}" for row in warn_moved)
+            )
+        if relocated:
+            print(
+                f"【材质转资源】透明段重建搬移 $swapkey 门控行：共 {len(relocated)} 段"
+                f"（文件 {file_name}），全文件总量未变"
+            )
+        if high_rows:
+            summary = (
+                f"【材质转资源】本次导出出现 {len(high_rows)} 处非透明段 if/endif "
+                f"异常形态（WARN-HIGH），详见上方日志"
+            )
+            print(summary)
+            if callable(report):
+                try:
+                    report({"WARNING"}, summary)
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _discard_matswitch_backup(ini_file):
+        """成功写盘后清掉取证备份；失败回滚路径不调用（备份要留着）。"""
+        backup_path = f"{ini_file}.matswitch-bak"
+        try:
+            if os.path.exists(backup_path):
+                os.remove(backup_path)
+        except OSError:
+            pass
 
     @classmethod
     def _strip_previous_transparency_sections(cls, content):
@@ -1962,6 +2352,7 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
                     object_to_diffuse_swapkey[obj.name] = current_swap_variable
 
             used_swap_keys.add(current_swap_variable)
+            marker_namespace = _matswitch_marker_identity(self)
 
             generated_lines.append(f"; {texture_type} 材质切换 (组: {current_swap_variable})")
             for index, material in enumerate(ordered_materials):
@@ -1981,6 +2372,10 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
                     binding_mode=getattr(self, "_active_binding_mode", "FIXED"),
                 )
                 if new_line:
+                    # 归属标记：重导出只按这对标记删自己的块（不按变量号猜）。
+                    generated_lines.append(_matswitch_marker_line(
+                        "begin", marker_namespace, current_swap_variable
+                    ))
                     generated_lines.append(f"if {current_swap_variable} == {index}")
                     if is_glow and (brightness_line := self._glow_brightness_line(material.name, param_name)):
                         generated_lines.append("    " + brightness_line)
@@ -1993,6 +2388,9 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
                         if alpha_line:
                             generated_lines.append(f"    {alpha_line}")
                     generated_lines.append("endif")
+                    generated_lines.append(_matswitch_marker_line(
+                        "end", marker_namespace, current_swap_variable
+                    ))
             generated_lines.append("")
 
         return generated_lines, next_swap_key_num
@@ -2281,20 +2679,6 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
             or "材质切换" in stripped
         )
 
-    def _is_material_switch_if_line(self, line: str) -> bool:
-        base_var = str(getattr(self, "material_switch_var", "") or "").strip()
-        if not base_var:
-            return False
-
-        match = re.match(r"^if\s+(\$\w+?)(\d+)\s*==", line.strip())
-        base_match = re.match(r"^(\$\w+?)(\d+)$", base_var)
-        if match and base_match:
-            var_prefix, var_index = match.groups()
-            base_prefix, base_index = base_match.groups()
-            return var_prefix == base_prefix and int(var_index) >= int(base_index)
-
-        return line.strip().startswith(f"if {base_var} ")
-
     @staticmethod
     def _should_emit_fx_reset(fx_kinds, next_mesh_fx_kinds) -> bool:
         """当前 mesh 是否需要发射 FX 复位行。
@@ -2349,50 +2733,131 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
             return last_endif_idx + 1
         return draw_idx + 1
 
-    def _strip_generated_material_lines(self, lines, preserved_ps_slots=None):
+    def _find_matswitch_block_end(self, lines, start_index, namespace, variable,
+                                  section_name="", ini_path=""):
+        """从 ``@@MATSWITCH:…:begin`` 行起找到配对的 ``end`` 标记，返回 (endif 行号, end 行号)。
+
+        口径：以 end 标记为锚，区间内按 if/endif 嵌套计数校验（if +1 / endif −1，
+        最深值不得 < 0，到 end 标记时必须回到 0）。这样既能处理块内嵌套 if，也能
+        容忍「块体内被拆成两个同条件 if 段」这种仍然配平的重排。
+
+        找不到 end 标记（扫到段尾）、深度提前变负、区间内又出现本节点/别的节点的
+        begin 标记（嵌套或串块）—— 一律抛 :class:`MaterialSwitchMarkerError`
+        （点名文件/段/变量），绝不"删一半"。
+        """
+        depth = 0
+        endif_index = None
+        for index in range(start_index + 1, len(lines)):
+            stripped = str(lines[index]).strip()
+            marker = _MATSWITCH_MARKER_RE.match(stripped)
+            if marker:
+                same_block = (
+                    marker.group("ns") == namespace and marker.group("var") == variable
+                )
+                if marker.group("kind") == "begin":
+                    if same_block:
+                        # 重排（如 pro 的 if 块拆分）可能把 begin 与 if 头一起复制：
+                        # 同一个块出现第二个 begin 仍然属于本节点，继续扫到配对 end。
+                        continue
+                    raise MaterialSwitchMarkerError(
+                        f"标记块内出现别的 begin 标记（{stripped!r}），归属不明",
+                        ini_path, section_name, variable,
+                    )
+                if same_block:
+                    if depth != 0:
+                        raise MaterialSwitchMarkerError(
+                            f"end 标记处 if/endif 未配平（深度 {depth}）",
+                            ini_path, section_name, variable,
+                        )
+                    return endif_index, index
+                raise MaterialSwitchMarkerError(
+                    f"标记块内出现别的 end 标记（{stripped!r}），归属不明",
+                    ini_path, section_name, variable,
+                )
+            if stripped.startswith("if ") or stripped.startswith("if("):
+                depth += 1
+            elif stripped == "endif":
+                depth -= 1
+                if depth < 0:
+                    raise MaterialSwitchMarkerError(
+                        f"标记块内 endif 多于 if（深度 {depth}）",
+                        ini_path, section_name, variable,
+                    )
+                if depth == 0:
+                    endif_index = index
+
+        raise MaterialSwitchMarkerError(
+            "标记块扫到段尾仍未找到配对的 end 标记（if/endif 深度未回到 0）",
+            ini_path, section_name, variable,
+        )
+
+    def _strip_generated_material_lines(self, lines, preserved_ps_slots=None, *,
+                                        section_name="", ini_path=""):
+        """摘掉**本节点自己写过**的材质切换块：只认成对 ``@@MATSWITCH`` 标记。
+
+        归属不按变量名/编号猜（旧实现按「同前缀 + 编号 ≥ 起始号」），所以作者手写或
+        别的节点写的 ``if $swapkeyN == k`` 原样保留；标记块按 if/endif 深度配对整块
+        摘除，标记不配平就抛错而不是删半截。
+        """
+        own_namespace = _matswitch_marker_identity(self)
         cleaned_lines = []
         inside_mesh_block = False
         inside_drag_tear = False
-        skipping_material_switch_block = False
         preserved_ps_slots = {
             str(slot or "").strip().lower()
             for slot in (preserved_ps_slots or [])
             if str(slot or "").strip()
         }
 
-        for line in lines:
-            stripped = line.strip()
+        index = 0
+        total = len(lines)
+        while index < total:
+            line = lines[index]
+            stripped = str(line).strip()
             if stripped == _DRAG_TEAR_BEGIN:
                 inside_drag_tear = True
             if inside_drag_tear:
                 cleaned_lines.append(line)
                 inside_drag_tear = stripped != _DRAG_TEAR_END
+                index += 1
                 continue
             if self.extract_mesh_name(line):
                 inside_mesh_block = True
-                skipping_material_switch_block = False
                 cleaned_lines.append(line)
+                index += 1
                 continue
 
-            if inside_mesh_block and self._is_material_switch_if_line(stripped):
-                skipping_material_switch_block = True
-                continue
-
-            if skipping_material_switch_block:
-                if stripped == "endif":
-                    skipping_material_switch_block = False
+            marker = _MATSWITCH_MARKER_RE.match(stripped)
+            if marker:
+                namespace = marker.group("ns")
+                variable = marker.group("var")
+                if marker.group("kind") != "begin":
+                    raise MaterialSwitchMarkerError(
+                        "出现没有 begin 的 end 标记", ini_path, section_name, variable
+                    )
+                _endif_index, end_index = self._find_matswitch_block_end(
+                    lines, index, namespace, variable, section_name, ini_path
+                )
+                if namespace != own_namespace:
+                    # 别的节点实例（或改名前的自己）的块：整块原样保留，连里面的行也
+                    # 不按"生成行"清理，避免把别人的内容削掉。
+                    cleaned_lines.extend(lines[index:end_index + 1])
+                index = end_index + 1
                 continue
 
             if inside_mesh_block and self._is_generated_material_line(stripped):
                 ps_match = re.match(
-            r"^(ps-t(?:\d+|\[[^\]]+\]))\s*=", stripped, re.IGNORECASE
-        )
+                    r"^(ps-t(?:\d+|\[[^\]]+\]))\s*=", stripped, re.IGNORECASE
+                )
                 if ps_match and ps_match.group(1).strip().lower() in preserved_ps_slots:
                     cleaned_lines.append(line)
+                    index += 1
                     continue
+                index += 1
                 continue
 
             cleaned_lines.append(line)
+            index += 1
 
         return cleaned_lines
 
@@ -3318,7 +3783,12 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
             if _self_alias_inserted:
                 ini_mapping["ps-t2"] = ini_mapping.get(diffuse_workspace_slot, "DiffuseMap")
                 preserved_ps_slots.add("ps-t2")
-        lines[:] = self._strip_generated_material_lines(lines, preserved_ps_slots=preserved_ps_slots)
+        lines[:] = self._strip_generated_material_lines(
+            lines,
+            preserved_ps_slots=preserved_ps_slots,
+            section_name=section_name,
+            ini_path=str(getattr(self, "_current_ini_file", "") or ''),
+        )
         config_path = os.path.normpath(all_sections.get('_config_path', ''))
         workspace_texture_ini_folder = "Textures"
         workspace_texture_folder = os.path.join(config_path, workspace_texture_ini_folder)
@@ -4244,6 +4714,30 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
 
         _LOG.info("🔧 材质转资源节点开始执行")
 
+        # 同名节点共用 <ns> 的检测：按「导出会话（树名 + 导出目录）」共享。
+        # 实例键用 id(self)：**仅用于运行期告警去重，永不写入 ini**（同名节点按名字算不出区别）。
+        # 每轮导出开始时清空 seen/warned（由 _register_matswitch_namespaces 检测到
+        # 「同一实例再次出现」时重置），所以上轮条目不会让本轮误报，warned 也不会永久生效。
+        session_key = (
+            str(getattr(getattr(self, "id_data", None), "name", "") or ""),
+            os.path.normcase(os.path.abspath(str(mod_export_path or ""))),
+        )
+        session = self.__class__._matswitch_export_sessions.setdefault(
+            session_key, {"seen": {}, "warned": {}, "round": set()}
+        )
+        while len(self.__class__._matswitch_export_sessions) > 64:
+            self.__class__._matswitch_export_sessions.pop(
+                next(iter(self.__class__._matswitch_export_sessions))
+            )
+        _register_matswitch_namespaces(
+            session["seen"], session["warned"],
+            {_matswitch_marker_identity(self)},
+            str(getattr(self, "name", "") or ""),
+            id(self),
+            report=getattr(self, "report", None),
+            round_instances=session["round"],
+        )
+
         # 每次导出重新计贴图进度（多个材质转资源节点各自从 1 开始，文本自带节点前缀）
         self._reset_texture_progress()
         # TTL 让位原因（供面板/报告读取），每次导出重置。
@@ -4259,6 +4753,8 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
 
             with open(ini_file, 'r', encoding='utf-8') as f:
                 content = f.read()
+            # R3 的对照基线：文件读进来的原始内容（后面 content 会被拆块改写）。
+            raw_content = content
 
             content = ''.join(line for line in content.splitlines(keepends=True)
                               if not line.strip().startswith('; MaterialRabbitFX '))
@@ -4274,6 +4770,7 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
             preamble_lines, sections = self._parse_ini_content(content)
 
             sections['_config_path'] = mod_export_path
+            self._current_ini_file = ini_file
             self._prewarm_material_sources(sections)
 
             transparency_sections_to_add = OrderedDict()
@@ -4330,9 +4827,19 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
                 preserved_tail_content=preserved_tail_content,
                 preserved_driver_content=preserved_driver_content,
             )
+            # R3：落盘前自校验。只判「本节点把结构改坏」——改前就配平、改后不配平，
+            # 或改前已坏而改后更差，都回滚并抛错；改前已坏的段打 WARN 后跳过。
+            unbalanced_input, relocated_gates = self._guard_material_switch_rewrite(
+                ini_file, raw_content, new_content
+            )
 
             with open(ini_file, 'w', encoding='utf-8', newline='\n') as f:
                 f.write(new_content)
+            # 成功落盘：取证备份不再需要（失败回滚路径会留着它）。
+            self._discard_matswitch_backup(ini_file)
+            self._warn_unbalanced_input_sections(
+                ini_file, unbalanced_input, relocated_gates
+            )
 
             final_sections = self._parse_ini_content(new_content)[1]
             records = []
