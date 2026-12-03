@@ -9232,11 +9232,27 @@ class ExportZZMI(ExportUnity):
                 slot_fix_enabled = GlobalProterties.zzz_use_slot_fix()
                 uses_slot_fix = False
 
+                has_normal_map = any(
+                    mark.mark_name == ZZMITextureMarkName.NormalMap
+                    and M_IniHelper.is_slot_binding_mark_type(mark.mark_type)
+                    for mark in texture_markup_info_list
+                )
                 for texture_markup_info in texture_markup_info_list:
                     if not M_IniHelper.is_slot_binding_mark_type(texture_markup_info.mark_type):
                         continue
 
-                    slot_fix_resource_name = self.SLOT_FIX_RESOURCE_NAME_DICT.get(texture_markup_info.mark_name)
+                    mark_name = texture_markup_info.mark_name
+                    if (
+                        slot_fix_enabled
+                        and not has_normal_map
+                        and mark_name == ZZMITextureMarkName.LightMap
+                        and texture_markup_info.mark_slot.casefold() == "ps-t4"
+                        and getattr(texture_markup_info, "source_format", "") == "R16G16B16A16_FLOAT"
+                    ):
+                        # Legacy face marks label the native face normal map as LightMap.
+                        # The outline branch would bind that alias over its LUT at ps-t3.
+                        mark_name = ZZMITextureMarkName.NormalMap
+                    slot_fix_resource_name = self.SLOT_FIX_RESOURCE_NAME_DICT.get(mark_name)
                     if slot_fix_enabled and slot_fix_resource_name is not None:
                         texture_override_ib_section.append(
                             slot_fix_resource_name + " = ref " + texture_markup_info.get_resource_name()
