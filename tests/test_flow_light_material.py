@@ -42,6 +42,17 @@ class MaterialProfileTests(unittest.TestCase):
         self.assertIn('drawindexed = 12,3,0', overlay)
         self.assertFalse(any(line.startswith(('vs =', 'o0 =', 'od =')) for line in overlay))
 
+    def test_pixel_shader_selects_the_pass_at_the_draw_call(self):
+        pixel_shader = '317d6c9ed9b65136'
+        sections = material.build_overlay_sections('one', [], pixel_shader)
+        self.assertEqual(sections['[ShaderOverrideFLMaterialPass_one]'],
+                         ['hash = ' + pixel_shader, f'filter_index = {material.MATERIAL_PIXEL_PASS}'])
+        guard = material.overlay_scope('one', 0, pixel_shader)[1]
+        self.assertIn(f'ps == {material.MATERIAL_PIXEL_PASS}', guard)
+        self.assertTrue(guard.endswith('@od && @o0'))
+        self.assertIn('@o0 && @o1 && @o2 && @o3', material.overlay_scope('one', 0)[1])
+        self.assertNotIn('$fl_material_pass_one', guard)
+
 
 if __name__ == '__main__':
     unittest.main()

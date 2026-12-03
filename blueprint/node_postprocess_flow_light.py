@@ -137,6 +137,11 @@ class SSMTNode_PostProcess_FlowLight(SSMTNode_PostProcess_Base):
     )
     flow_objects: bpy.props.CollectionProperty(type=FlowLightObjectItem)  # type: ignore
     active_flow_object: bpy.props.IntProperty(name="活动物体", default=0)  # type: ignore
+    material_pixel_shader: bpy.props.StringProperty(
+        name="材质通道 PS Hash",
+        description="可指定抓帧中与流光输入匹配的四目标材质通道像素着色器，留空使用默认顶点着色器匹配",
+        default="",
+    )
 
     def draw_buttons(self, context, layout):
         del context
@@ -144,6 +149,7 @@ class SSMTNode_PostProcess_FlowLight(SSMTNode_PostProcess_Base):
         box.label(text="模型材质流光（ZZZ）", icon='MATERIAL')
         for prop in ("effect_mode", "surface_gain", "rim_power", "scan_axis", "scan_min", "scan_max"):
             box.prop(self, prop)
+        box.prop(self, "material_pixel_shader")
         box.label(text="边缘光位于模型表面内侧", icon='INFO')
         box = layout.box()
         box.label(text="扫光", icon='LIGHT')
@@ -529,6 +535,9 @@ class SSMTNode_PostProcess_FlowLight(SSMTNode_PostProcess_Base):
     def _apply_material(self, sections, resolved, tag, params, mod_export_path):
         if float(getattr(self, 'scan_max', 1.8)) <= float(getattr(self, 'scan_min', 0.0)):
             raise ValueError('流光扫光终点必须大于起点')
+        pixel_shader = getattr(self, 'material_pixel_shader', '').strip().lower().removeprefix('0x')
+        if pixel_shader and not re.fullmatch(r'[0-9a-f]{16}', pixel_shader):
+            raise ValueError('材质通道 PS Hash 必须是 16 位十六进制数')
         with open(os.path.join(self._toolset_dir(), 'material.hlsl'), encoding='utf-8') as source:
             constants = core.shader_constants(params)
             constants.update({
@@ -550,7 +559,7 @@ class SSMTNode_PostProcess_FlowLight(SSMTNode_PostProcess_Base):
         for index, draw in reversed(list(enumerate(resolved))):
             lines = sections[draw['section_key']]
             site = draw['line_index']
-            lines[site + 1:site + 1] = material.overlay_scope(tag, index)
+            lines[site + 1:site + 1] = material.overlay_scope(tag, index, pixel_shader)
         constants_lines = sections.setdefault('[Constants]', [])
         # 只留一条 plain `global $fl_enable = <原值>`：
         # - 旧导出/宿主可能写的是 `global persist ...`，persist 会把玩家按键值
@@ -575,7 +584,7 @@ class SSMTNode_PostProcess_FlowLight(SSMTNode_PostProcess_Base):
         if enable_value is None:
             normalized_constants.append('global $fl_enable = 1')
         constants_lines[:] = normalized_constants
-        gate_constants, gate_reset, gate_mark = material.character_blocks(tag)
+        gate_constants, gate_reset, gate_mark = material.character_blocks(tag, pixel_shader)
         while constants_lines and not str(constants_lines[-1]).strip():
             constants_lines.pop()
         constants_lines.append('')
@@ -587,7 +596,7 @@ class SSMTNode_PostProcess_FlowLight(SSMTNode_PostProcess_Base):
         present_lines.extend(gate_reset)
         for section_key in dict.fromkeys(draw['section_key'] for draw in resolved):
             sections[section_key][0:0] = gate_mark
-        sections.update(material.build_overlay_sections(tag, resolved))
+        sections.update(material.build_overlay_sections(tag, resolved, pixel_shader))
         # 放在最后：每次都是「先删后加」，段序稳定，重复导出逐字节相同。
         # 留空 = 不绑键：不写段（旧段已在 _strip_old_flowlight 里删掉）。
         key_spec = normalise_toggle_key(getattr(self, 'key_toggle', ''))

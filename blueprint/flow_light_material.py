@@ -5,17 +5,20 @@ import re
 import zlib
 
 ZZZ_NORMAL_VERTEX_SHADER = 'c280f6945b23a42a'
+MATERIAL_PIXEL_PASS = 7613044
 
 
-def build_overlay_sections(tag, draws):
+def build_overlay_sections(tag, draws, pixel_shader=''):
     """Hash lookup only: never register a global ShaderRegex for material flow."""
-    sections = {
-        '[ShaderOverrideFLMaterialPass_%s]' % tag: [
+    if pixel_shader:
+        selector = ['hash = ' + pixel_shader, 'filter_index = %d' % MATERIAL_PIXEL_PASS]
+    else:
+        selector = [
             'hash = ' + ZZZ_NORMAL_VERTEX_SHADER,
             '$fl_material_pass_%s = 1' % tag,
             'post $fl_material_pass_%s = 0' % tag,
-        ],
-    }
+        ]
+    sections = {'[ShaderOverrideFLMaterialPass_%s]' % tag: selector}
     for index, draw in enumerate(draws):
         lines = [
             'ps = ./res/flow_light/%s.material.hlsl' % tag,
@@ -31,11 +34,13 @@ def build_overlay_sections(tag, draws):
     return sections
 
 
-def overlay_scope(tag, index):
+def overlay_scope(tag, index, pixel_shader=''):
     prefix = 'fl_%s_%d' % (tag, index)
+    material_pass = ('ps == %d' % MATERIAL_PIXEL_PASS if pixel_shader else '$fl_material_pass_%s' % tag)
+    target_gate = '@od && @o0' if pixel_shader else '@od && @o0 && @o1 && @o2 && @o3'
     return [
         '; FLOWLIGHT_MATERIAL_POST_BEGIN ' + tag,
-        'if $fl_enable && $fl_character_seen_%s && $fl_material_pass_%s && @od && @o0 && @o1 && @o2 && @o3' % (tag, tag),
+        'if $fl_enable && $fl_character_seen_%s && %s && %s' % (tag, material_pass, target_gate),
         '    local $%s_x = x244' % prefix,
         '    local $%s_y = y244' % prefix,
         '    x244 = %d' % material_magic(tag),
@@ -48,11 +53,14 @@ def overlay_scope(tag, index):
     ]
 
 
-def character_blocks(tag):
+def character_blocks(tag, pixel_shader=''):
     def block(kind, lines):
         return ['; FLOWLIGHT_CHARACTER_%s_BEGIN %s' % (kind, tag)] + lines + ['; FLOWLIGHT_CHARACTER_%s_END %s' % (kind, tag)]
+    constants = ['global $fl_character_seen_%s = 0' % tag]
+    if not pixel_shader:
+        constants.append('global $fl_material_pass_%s = 0' % tag)
     return (
-        block('CONSTANTS', ['global $fl_character_seen_%s = 0' % tag, 'global $fl_material_pass_%s = 0' % tag]),
+        block('CONSTANTS', constants),
         block('RESET', ['post $fl_character_seen_%s = 0' % tag]),
         block('MARK', ['$fl_character_seen_%s = 1' % tag]),
     )
