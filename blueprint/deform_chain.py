@@ -64,6 +64,7 @@ _BONE_MATRIX_ORDER = {
 
 TEXT_APPEND_NODE = "SSMTNode_PostProcess_TextAppend"
 BUFFER_CLEANUP_NODE = "SSMTNode_PostProcess_BufferCleanup"
+DISSOLVE_NODE = "SSMTNode_PostProcess_Dissolve"
 
 
 def order_bone_matrix_nodes(nodes):
@@ -82,6 +83,10 @@ def order_bone_matrix_nodes(nodes):
 def order_postprocess_nodes(nodes):
     ordered = order_bone_matrix_nodes(nodes)
     active_types = {node.bl_idname for node in ordered if not getattr(node, "mute", False)}
+    if DISSOLVE_NODE in active_types:
+        # Material, glow and visibility nodes establish the final draw commands.
+        order = {DISSOLVE_NODE: 1, TEXT_APPEND_NODE: 2, BUFFER_CLEANUP_NODE: 3}
+        return sorted(ordered, key=lambda node: order.get(node.bl_idname, 0))
     if {TEXT_APPEND_NODE, BUFFER_CLEANUP_NODE} <= active_types:
         # Cleanup needs the filename references introduced by the terminal text node.
         order = {TEXT_APPEND_NODE: 1, BUFFER_CLEANUP_NODE: 2}

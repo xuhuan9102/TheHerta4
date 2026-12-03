@@ -1464,6 +1464,7 @@ class SSMT_MT_NodeMenu_PostProcess_Creative(bpy.types.Menu):
         # 原版「RabbitFX贴图后处理」已弃用：功能由「材质转资源pro → RabbitFX贴图后处理pro」链承担，且不会自动迁移。
         _add_node_entry(layout, "RabbitFX贴图后处理pro", 'LIGHT', "SSMTNode_PostProcess_RabbitFXPro")
         _add_node_entry(layout, "TTL 贴图后处理", 'LIGHT', "SSMTNode_PostProcess_TTL")
+        _add_node_entry(layout, "物体消融", 'SHADERFX', "SSMTNode_PostProcess_Dissolve")
         _add_node_entry(layout, "PS绑定+IB限定", 'SHADERFX', "SSMTNode_PostProcess_PSBinding")
 
 
