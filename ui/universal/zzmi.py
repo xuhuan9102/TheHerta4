@@ -9592,7 +9592,9 @@ class ExportZZMI(ExportUnity):
             generated = transfer.install_transfer_sections(
                 sections, model.draw_ib, mesh, mapping_file
             )
-            for header in (mesh.position_override, mesh.blend_override):
+            for header in (mesh.position_override, mesh.blend_override, transfer.native_palette_override(mesh)):
+                if header not in owners:
+                    continue
                 owner, has_header = owners[header]
                 transfer.replace_builder_section(
                     owner, header, has_header, sections[header]

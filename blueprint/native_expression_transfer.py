@@ -283,6 +283,10 @@ def render_transfer_sections(draw_hash, mesh, mapping_file):
     return f"run = {command}", sections
 
 
+def native_palette_override(mesh):
+    return mesh.position_override.removesuffix("]") + "_NativePalette]"
+
+
 def install_transfer_sections(sections, draw_hash, mesh, mapping_file):
     run_command, resources = render_transfer_sections(draw_hash, mesh, mapping_file)
     position_lines = sections[mesh.position_override]
@@ -339,6 +343,23 @@ def install_transfer_sections(sections, draw_hash, mesh, mapping_file):
         "handling = skip",
         f"draw = {vertex_count}, 0",
     }
+    palette_lines = sections.get(native_palette_override(mesh), [])
+    merged_deform = []
+    if any(line.lstrip().startswith(palette_prefix) for line in palette_lines):
+        # New merged INIs capture the live palette in a separate Position override.
+        # Move both Position handlers together so a rotating VB0 cannot bypass them.
+        for lines in (palette_lines, position_lines):
+            metadata, commands = [], []
+            for line in lines:
+                stripped = line.strip()
+                directive = stripped.partition("=")[0].strip()
+                if directive == "hash" or directive == "filter_index" or directive.startswith("match_"):
+                    metadata.append(line)
+                elif stripped and stripped not in generated_lines and not stripped.startswith(";MARK:"):
+                    commands.append(line)
+            lines[:] = metadata
+            merged_deform.extend(commands)
+
     position_lines[:] = [line for line in position_lines if line.strip() not in generated_lines]
 
     blend_lines[:] = [
@@ -355,13 +376,19 @@ def install_transfer_sections(sections, draw_hash, mesh, mapping_file):
         (index + 1 for index, line in enumerate(blend_lines) if line.strip().startswith("hash = ")),
         len(blend_lines),
     )
-    blend_lines[insert_at:insert_at] = [
-        match_vertex_count,
+    draw_lines = [
         run_command,
         f"vb2 = {mesh.blend_resource}",
         "handling = skip",
         f"draw = {vertex_count}, 0",
     ]
+    if merged_deform:
+        draw_lines = [
+            "if (DRAW_TYPE == 1 || DRAW_TYPE == 3) && so0 !== null && vs-t0 !== null",
+            *(f"    {line}" for line in (*merged_deform, *draw_lines)),
+            "endif",
+        ]
+    blend_lines[insert_at:insert_at] = [match_vertex_count, *draw_lines]
     sections.update(resources)
     return resources
 

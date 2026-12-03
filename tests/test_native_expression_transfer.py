@@ -216,6 +216,39 @@ class NativeExpressionTransferTests(unittest.TestCase):
         self.assertIn("vb0 = ResourceZZMINativeExpression_feed1234_AdjustedPosition", shader)
         self.assertNotIn("ResourceTestPosition = copy cs-u5", shader)
 
+    def test_split_merged_palette_capture_and_binding_follow_animated_blend(self):
+        position = "[TextureOverride_VB_feed1234_head_Position]"
+        palette = "[TextureOverride_VB_feed1234_head_Position_NativePalette]"
+        blend = "[TextureOverride_VB_feed1234_head_Blend]"
+        capture = "    ResourceZZPalette_feed1234_s1 = copy vs-t0 unless_null"
+        attach = "run = CustomShaderZZMIMergedSkeletonAttach_C0_s1"
+        bind = "vs-t0 = ResourceZZMergedSkeleton_G0_s1"
+        replay = "run = CommandListZZMINativeExpression_feed1234"
+        sections = {
+            palette: ["hash = a123bcde", "match_priority = -100",
+                      "if so0 !== null && vs-t0 !== null", capture, "endif"],
+            position: ["hash = a123bcde", "vb3 = ResourceTestPosition", attach, bind],
+            blend: ["hash = b234cdef"],
+        }
+        mesh = transfer.TransferMesh(
+            position, "ResourceTestPosition", "Meshes/Position.buf", blend, "ResourceTestBlend",
+            np.zeros((3, 10)), np.arange(3, dtype="<u4"), np.ones((3, 10)),
+        )
+
+        transfer.install_transfer_sections(sections, "feed1234", mesh, "Meshes/Map.buf")
+        transfer.install_transfer_sections(sections, "feed1234", mesh, "Meshes/Map.buf")
+
+        self.assertEqual(sections[palette], ["hash = a123bcde", "match_priority = -100"])
+        self.assertEqual(sections[position], ["hash = a123bcde"])
+        self.assertEqual(sections[blend], [
+            "hash = b234cdef", "match_vertex_count = 3",
+            "if (DRAW_TYPE == 1 || DRAW_TYPE == 3) && so0 !== null && vs-t0 !== null",
+            "    if so0 !== null && vs-t0 !== null", f"    {capture}", "    endif",
+            "    vb3 = ResourceTestPosition", f"    {attach}", f"    {bind}",
+            f"    {replay}", "    vb2 = ResourceTestBlend", "    handling = skip",
+            "    draw = 3, 0", "endif",
+        ])
+
     def test_blend_filter_uses_native_vertex_count(self):
         position_override = "[TextureOverride_VB_feed1234_head_Position]"
         blend_override = "[TextureOverride_VB_feed1234_head_Blend]"
