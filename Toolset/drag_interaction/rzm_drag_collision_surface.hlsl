@@ -37,8 +37,7 @@ void ContactLimit(float3 weights, float3 body, float3 cloth[3], float3 distance,
     weights /= max(weights.x + weights.y + weights.z, 1e-12);
     float3 start = cloth[0] * weights.x + cloth[1] * weights.y + cloth[2] * weights.z;
     float gap = dot(body - start, direction);
-    // An entering body surface behind the original cloth does not block it.
-    // Already intersecting input geometry is outside this solver's contract.
+    // A contact behind the original cloth lies outside its forward sweep.
     if (gap < -1e-6) return;
     float travel = dot(weights, distance);
     if (travel <= 1e-12) return;
@@ -53,10 +52,8 @@ void LimitAgainstBody(uint tri, float3 cloth[3], float3 distance, float3 directi
     body[0] = Source[ids.x].position;
     body[1] = Source[ids.y].position;
     body[2] = Source[ids.z].position;
-    float3 normal = cross(body[1] - body[0], body[2] - body[0]);
-    float3 reference = Source[ids.x].normal + Source[ids.y].normal + Source[ids.z].normal;
-    if (dot(normal, reference) < 0.0) normal = -normal;
-    if (dot(normal, direction) >= -1e-8 * max(length(normal), 1e-12)) return;
+    // Every body surface ahead can intersect cloth during the sweep,
+    // including a back face in open or overlapping source geometry.
     float3 weights;
     [unroll]
     for (uint k = 0u; k < 3u; ++k)

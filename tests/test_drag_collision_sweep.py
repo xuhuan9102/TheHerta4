@@ -71,6 +71,36 @@ class SweepBindingTests(unittest.TestCase):
         self.assertTrue(orders, "sweep and surface must bind the Morton order with copy")
 
     @unittest.skipUnless(sys.platform == "win32", "D3D11 requires Windows")
+    def test_parallel_drag_checks_the_surface_ahead_regardless_of_its_normal(self):
+        from tools.check_drag_collision_sweep import D3D, surface_intersections
+
+        positions = np.array([
+            [0, -2, -2], [0, 0, 2], [0, 2, -2],
+            [-.1, -.2, -.2], [-.15, .2, -.2], [-.3, 0, .2],
+        ], dtype=np.float32)
+        normals = np.tile(np.array([1, 0, 0], dtype=np.float32), (len(positions), 1))
+        body = np.array([[0, 1, 2]], dtype=np.uint32)
+        cloth = np.array([[3, 4, 5]], dtype=np.uint32)
+        controlled = np.array([0, 0, 0, 1, 1, 1], dtype=np.float32)
+        gpu = D3D()
+        try:
+            for sign in (1, -1):
+                with self.subTest(normal_sign=sign):
+                    target = positions.copy()
+                    target[3:, 0] += .2
+                    solved = gpu.solve(positions, body, target, controlled, cloth_triangles=cloth,
+                                       normals=normals * sign)
+                    self.assertFalse(surface_intersections(solved[cloth], positions[body]))
+                    self.assertTrue(np.all(solved[3:, 0] > positions[3:, 0] + .04))
+
+                    target[3:, 0] = positions[3:, 0] - .2
+                    solved = gpu.solve(positions, body, target, controlled, cloth_triangles=cloth,
+                                       normals=normals * sign)
+                    np.testing.assert_array_equal(solved, target)
+        finally:
+            gpu.release()
+
+    @unittest.skipUnless(sys.platform == "win32", "D3D11 requires Windows")
     def test_emitted_collision_chain_preserves_outward_drag_and_blocks_entry(self):
         spec = importlib.util.spec_from_file_location(
             "collision_command_gpu", ROOT / "tools/check_drag_cloth.py"
