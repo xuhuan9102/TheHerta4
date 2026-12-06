@@ -41,6 +41,34 @@ class DragBufferBindingTests(unittest.TestCase):
         node._emit_component_resources(sections, comp, "unit")
         return node, sections, comp, blend
 
+    def test_replay_checks_current_input_buffer_size(self):
+        name = "ResourceTestInput"
+        sections = {
+            f"[{name}]": ["type = Buffer", "stride = 4"],
+            "[TestDraw]": [
+                f"if $enabled == 1 && {name}->size >= 8",
+                "$draw = 1",
+                "else",
+                "$draw = 0",
+                "endif",
+            ],
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            runner = self.runtime.GeneratedCloth(temp, sections, {})
+            try:
+                runner.variables["$enabled"] = 1
+                runner.execute("TestDraw")
+                self.assertEqual(runner.variables["$draw"], 0)
+                self.assertNotIn(name, runner.resources)
+
+                for words, expected in ((1, 0), (2, 1), (1, 0)):
+                    with self.subTest(words=words, expected=expected):
+                        runner.external(name, np.zeros(words, dtype="<u4"), 4, 42)
+                        runner.execute("TestDraw")
+                        self.assertEqual(runner.variables["$draw"], expected)
+            finally:
+                runner.close()
+
     def test_short_native_stream_preserves_its_attributes_and_clears_missing_rows(self):
         path = Path(__file__).resolve().parents[1] / "Toolset/drag_interaction/rzm_jiggle_seed.hlsl"
         sections = {"[Seed]": [f"cs = {path.as_posix()}", "cs-t0 = ref ResourceSeedSource",

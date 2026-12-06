@@ -356,14 +356,17 @@ class GeneratedCloth:
         values = {"time": self.variables["time"]}
 
         def substitute(match):
-            name = match.group()
-            if name not in self.variables:
-                return "0"
+            resource_name = match["resource"]
+            if resource_name is None:
+                value = self.variables.get(match[0], 0)
+            else:
+                resource = self.resources.get(resource_name)
+                value = resource.size if resource is not None else 0
             alias = "V" + str(len(values))
-            values[alias] = self.variables[name]
+            values[alias] = value
             return alias
 
-        expression = re.sub(r"\$[\w]+", substitute, text)
+        expression = re.sub(r"(?P<resource>\bResource\w*)->size\b|\$\w+", substitute, text)
         expression = expression.replace("&&", " and ").replace("||", " or ")
         binary = {
             ast.Add: operator.add,
