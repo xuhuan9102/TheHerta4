@@ -12,6 +12,9 @@ PACKAGE = "_ssmt_object_dissolve_test"
 package = types.ModuleType(PACKAGE)
 package.__path__ = [str(ROOT)]
 sys.modules.setdefault(PACKAGE, package)
+blueprint_package = types.ModuleType(f"{PACKAGE}.blueprint")
+blueprint_package.__path__ = [str(ROOT / "blueprint")]
+sys.modules.setdefault(blueprint_package.__name__, blueprint_package)
 effects = importlib.import_module(f"{PACKAGE}.blueprint.dissolve_effects")
 ini = importlib.import_module(f"{PACKAGE}.blueprint.dissolve_ini")
 
