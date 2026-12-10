@@ -199,6 +199,38 @@ def _editing_rig(node):
     return node if node.armature is not None else None
 
 
+def _active_numbering_node(context):
+    node = getattr(context, "node", None)
+    if getattr(node, "bl_idname", None) != NODE_IDNAME:
+        return None
+    item = _editing_rig(node)
+    armature = item.armature if item is not None else None
+    if armature is None or armature != getattr(context, "active_object", None):
+        return None
+    if armature.mode not in {"EDIT", "POSE"}:
+        return None
+    return node, armature
+
+
+def _bone_numbering_selection(armature):
+    def visible(bone):
+        return not (bone.hide or bone.hide_select) and (
+            not bone.collections or any(group.is_visible_effectively for group in bone.collections)
+        )
+
+    if armature.mode == "EDIT":
+        bones = armature.data.edit_bones
+        return bones, {bone.name for bone in bones if bone.select and visible(bone)}
+
+    bones = armature.data.bones
+    selected = {
+        pose.name for pose in armature.pose.bones
+        if getattr(pose, "select", getattr(pose.bone, "select", False))
+        and not getattr(pose, "hide", False) and visible(pose.bone)
+    }
+    return bones, selected
+
+
 class SSMT_UL_BoneMatrixRigs(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         layout.prop(item, "armature", text="", icon="ARMATURE_DATA")
@@ -282,6 +314,133 @@ class SSMT_OT_BoneMatrixListEdit(bpy.types.Operator):
         return {"FINISHED"}
 
 
+_BONE_DRIVER_PATH_PREFIX = re.compile(r'^(?:pose\.|data\.)?bones\["(?:[^"\\]|\\.)*"\](?=[.\[])')
+
+
+def _bone_numbering_driver_repairs(armature, plan):
+    """Snapshot valid RNA references on this rig that Blender may leave stale (T153229)."""
+    object_paths, data_paths = {}, {}
+    for bone, name in plan:
+        old = bpy.utils.escape_identifier(bone.name)
+        for prefix, paths in (
+            ("pose.bones", object_paths), ("data.bones", object_paths), ("bones", data_paths),
+        ):
+            paths[f'{prefix}["{old}"]'] = f'{prefix}["{name}"]'
+
+    repairs = []
+
+    def collect(reference, owner, paths):
+        path = reference.data_path
+        match = _BONE_DRIVER_PATH_PREFIX.match(path)
+        new_prefix = paths.get(match.group()) if match else None
+        if new_prefix is None:
+            return
+        try:
+            owner.path_resolve(path)
+        except ValueError:
+            return  # Do not adopt references that were already broken.
+        repairs.append((reference, path, new_prefix + path[match.end():]))
+
+    for owner, paths in ((armature, object_paths), (armature.data, data_paths)):
+        animation = owner.animation_data
+        if animation is None:
+            continue
+        for curve in animation.drivers:
+            collect(curve, owner, paths)
+            for variable in curve.driver.variables:
+                if variable.type != "SINGLE_PROP":
+                    continue
+                target = variable.targets[0]
+                if target.id == armature:
+                    collect(target, armature, object_paths)
+                elif target.id == armature.data:
+                    collect(target, armature.data, data_paths)
+    return repairs
+
+
+class SSMT_OT_BoneMatrixNumberBones(bpy.types.Operator):
+    bl_idname = "ssmt4.bone_matrix_number_bones"
+    bl_label = "骨骼数字重命名"
+    bl_description = "从起始编号为当前骨架的所选骨骼编号，跳过已占用的编号，保留已有数字名"
+    bl_options = {"UNDO", "INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        if _active_numbering_node(context) is None:
+            cls.poll_message_set("请激活节点当前骨架，并在编辑或姿态模式下选择骨骼")
+            return False
+        return True
+
+    def execute(self, context):
+        target = _active_numbering_node(context)
+        if target is None:
+            return {"CANCELLED"}
+        node, armature = target
+        if not armature.data.is_editable:
+            self.report({"WARNING"}, "当前骨架的数据不可编辑")
+            return {"CANCELLED"}
+        if armature.data.users > 1 and any(
+            obj != armature and obj.type == "ARMATURE" and obj.data == armature.data
+            for obj in bpy.data.objects
+        ):
+            self.report({"WARNING"}, "当前骨架数据被多个物体共用，请先设为单用户再重命名")
+            return {"CANCELLED"}
+
+        bones, selected = _bone_numbering_selection(armature)
+        if not selected:
+            self.report({"INFO"}, "未选中可重命名的骨骼")
+            return {"CANCELLED"}
+        occupied = set()
+        pending = []
+        for bone in bones:
+            if re.fullmatch(r"[0-9]+", bone.name):
+                # "0271" and "271" are the same slot to the exporter.
+                occupied.add(int(bone.name))
+            elif bone.name in selected:
+                pending.append(bone)
+        if not pending:
+            self.report({"INFO"}, "所选骨骼已经全部是数字名称")
+            return {"CANCELLED"}
+
+        # Blender leaves both vertex group names unchanged if the new name
+        # collides, which would silently switch the bone to unrelated weights.
+        for obj in bpy.data.objects:
+            if obj.vertex_groups and (
+                (obj.parent == armature and obj.parent_type == "ARMATURE")
+                or any(mod.type == "ARMATURE" and mod.object == armature for mod in obj.modifiers)
+            ):
+                occupied.update(
+                    int(group.name) for group in obj.vertex_groups if re.fullmatch(r"[0-9]+", group.name)
+                )
+
+        next_slot = node.bone_number_start
+        plan = []
+        for bone in pending:
+            while next_slot in occupied:
+                next_slot += 1
+            if next_slot > 65535:
+                self.report({"WARNING"}, "到 65535 为止没有足够可用编号，请降低起始编号")
+                return {"CANCELLED"}
+            plan.append((bone, str(next_slot)))
+            next_slot += 1
+
+        driver_repairs = _bone_numbering_driver_repairs(armature, plan)
+        if driver_repairs and armature.mode == "EDIT":
+            # Bone paths still resolve against the old name during Edit Mode.
+            # An early rewrite can invalidate the driver even after leaving it.
+            self.report({"WARNING"}, "所选骨骼有驱动引用，请在姿态模式下重命名")
+            return {"CANCELLED"}
+        # Keep Blender's native reference updates; repair only driver paths
+        # it did not update.
+        for bone, name in plan:
+            bone.name = name
+        for reference, previous_path, new_path in driver_repairs:
+            if reference.data_path == previous_path:
+                reference.data_path = new_path
+        self.report({"INFO"}, f"已重命名 {len(plan)} 根骨骼")
+        return {"FINISHED"}
+
+
 class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
     bl_idname = NODE_IDNAME
     bl_label = "骨骼矩阵控制"
@@ -296,6 +455,10 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
     )
     parent_links: bpy.props.CollectionProperty(type=SSMT_BoneMatrixParentLink)
     parent_index: bpy.props.IntProperty(default=0)
+    bone_number_start: bpy.props.IntProperty(
+        name="起始编号", description="跳过当前骨架和关联物体的顶点组已占用的编号",
+        default=0, min=0, max=65535,
+    )
     frame_start: bpy.props.IntProperty(name="起始帧", default=0)
     frame_end: bpy.props.IntProperty(name="结束帧", default=30)
     play_variable: bpy.props.StringProperty(
@@ -396,6 +559,8 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
         if len(self.rigs) > 1:
             rigs.label(text="同一编号以列表下方已开启的骨架为准")
         rig = _editing_rig(self)
+        rigs.prop(self, "bone_number_start")
+        rigs.operator(SSMT_OT_BoneMatrixNumberBones.bl_idname, icon="SORTSIZE")
         if rig is not None and rig.armature is not None:
             rigs.prop(rig, "attachment_slot")
             rigs.label(text="父骨覆盖（全局顶点组编号）")
@@ -580,7 +745,7 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
 _CLASSES = (
     *PHYSICS_CLASSES,
     SSMT_BoneMatrixParentLink, SSMT_BoneMatrixRig, SSMT_UL_BoneMatrixRigs, SSMT_UL_BoneMatrixParents,
-    SSMT_OT_BoneMatrixListEdit, SSMTNode_PostProcess_BoneMatrix,
+    SSMT_OT_BoneMatrixListEdit, SSMT_OT_BoneMatrixNumberBones, SSMTNode_PostProcess_BoneMatrix,
 )
 
 
