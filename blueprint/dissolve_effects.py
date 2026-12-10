@@ -1,5 +1,7 @@
 """DX11 commands and assets shared by the two object-ablation modes."""
 
+from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 import re
 
@@ -13,6 +15,7 @@ TEX_REGISTER = CONTROL_SLOT.split("-")[1]
 TTL_CONTROL = "$\\TTL\\"
 GLOW_DRAW = re.compile(r"\s*run\s*=\s*CommandList(?:Geo)?GlowFXRun\S*\s*$", re.I)
 GLOW_PREP = re.compile(r"\s*run\s*=\s*CommandListGeoGlowPrepareTTL\S*\s*$", re.I)
+LOD_SUFFIX = re.compile(r"_lod\d+$", re.I)
 
 
 def _indent(line):
@@ -38,17 +41,28 @@ def _restore(resource, binding):
     return [f"{binding} = ref {resource}", f"{resource} = null"]
 
 
+@dataclass
+class PeelGeometry:
+    indices: np.ndarray
+    depths: np.ndarray
+    outputs: list = field(default_factory=list)
+
+
 class DrawEffect:
-    def __init__(self, root, tag, mode, settings):
+    def __init__(self, root, tag, mode, settings, *, parallel=False):
         self.root = Path(root)
         self.tag = tag
         self.mode = mode
         self.settings = settings
+        self.parallel = parallel
         self.sections = {}
         self.assets = {}
         self.constants = []
+        self.present = []
         self.unbound = set()
         self.count = 0
+        self.coverage_masks = {}
+        self.peel_groups = defaultdict(dict)
 
     def asset(self, name, data):
         relative = f"res/object_dissolve/{self.tag}/{name}"
@@ -58,7 +72,7 @@ class DrawEffect:
     def shader(self, name, defines=""):
         return self.asset(name, defines.encode() + (SHADER_FOLDER / name).read_bytes())
 
-    def wrap(self, block, offset, draws, ib, section_name, sections, progress,
+    def wrap(self, block, offset, draws, ib, switch_group, section_name, sections, progress,
              reverse, active, gate_line, visible):
         block = block[:]
         if gate_line is not None:
@@ -70,7 +84,7 @@ class DrawEffect:
                 return None
             if any(draw.callee and not draw.callee.startswith("commandlist") for draw in draws):
                 return None
-            wrap = self._peel(stem, draws[0], ib, section_name, sections, progress, reverse)
+            wrap = self._peel(stem, draws[0], ib, section_name, sections, switch_group, progress, reverse)
         else:
             ttl = any(draw.is_ttl for draw in draws)
             wrap = self._dissolve(stem, progress, ttl)
@@ -170,11 +184,10 @@ class DrawEffect:
             "endif",
         ))]
 
-    def _dissolve(self, stem, progress, ttl):
-        self._pixel_regex()
-        mask, ttl_mask = f"Resource{stem}Mask", f"Resource{stem}TTLMask"
-        old_ttl, old_ps, old_cs = (f"Resource{stem}Saved{name}" for name in ("TTL", "PS", "CS"))
-        cs = f"CustomShader{stem}Generate"
+    def _coverage_mask(self, stem, progress):
+        if progress in self.coverage_masks:
+            return self.coverage_masks[progress]
+        mask = f"Resource{stem}Mask"
         settings = self.settings
         size = settings["resolution"]
         color = settings["edge_color"]
@@ -187,47 +200,61 @@ class DrawEffect:
             f"#define EDGE_STRENGTH {settings['edge_strength']:.8f}\n"
         )
         shader = self.shader("burn.hlsl", defines)
+        generator = f"CustomShader{stem}Generate"
+        saved_uav = f"Resource{stem}SavedCoverageUAV"
         self.sections[mask] = _texture("R32G32B32A32_FLOAT", size)
+        self.sections[saved_uav] = []
+        self.sections[generator] = [
+            f"cs = {shader}", *_save(saved_uav, "cs-u0"), f"cs-u0 = {mask}",
+            f"dispatch = {size // 8}, {size // 8}, 1", *_restore(saved_uav, "cs-u0"),
+        ]
+        save, restore = self._save_params("y508")
+        self.present.extend(scoped_lines("", f"{progress} > 0 && {progress} < 1", [
+            *save, f"y508 = {progress}", f"run = {generator}", *restore,
+        ]))
+        self.coverage_masks[progress] = mask
+        return mask
+
+    def _dissolve(self, stem, progress, ttl):
+        mask = self._coverage_mask(stem, progress)
+        old_ps = f"Resource{stem}SavedPS"
         self.sections[old_ps] = []
-        self.sections[old_cs] = []
-        saved_uavs = [f"Resource{stem}SavedUAV{slot}" for slot in range(2)]
-        for resource in saved_uavs:
-            self.sections[resource] = []
-        self.sections[cs] = [
-            f"cs = {shader}",
-            *[line for slot, resource in enumerate(saved_uavs) for line in _save(resource, f"cs-u{slot}")],
-            f"cs-u0 = {mask}",
-            f"cs-u1 = {ttl_mask}" if ttl else "cs-u1 = null",
-            f"dispatch = {size // 8}, {size // 8}, 1",
-            *[line for slot, resource in enumerate(saved_uavs) for line in _restore(resource, f"cs-u{slot}")],
-        ]
-        save_params, restore_params = self._save_params("x508", "y508", "z508", "w508")
+        save_params, restore_params = self._save_params(*(("x508", "z508", "w508") if ttl else ("x508",)))
         before = [
-            *save_params,
-            f"y508 = {progress}", "z508 = 0", "w508 = 0",
-            *_save(old_cs, "cs-t119"), "cs-t119 = null",
-        ]
-        if ttl:
-            self.sections[old_ttl] = []
-            self.sections[ttl_mask] = _texture("R32G32B32A32_FLOAT", size)
-            before.extend([
-                f"z508 = {TTL_CONTROL}mask_channel", f"w508 = {TTL_CONTROL}mask_invert",
-                *_save(old_ttl, TTL_TEXTURE), f"cs-t119 = ref {old_ttl}",
-            ])
-        before.extend([
-            f"run = {cs}", *_restore(old_cs, "cs-t119"),
-            *_save(old_ps, CONTROL_SLOT),
+            *save_params, *_save(old_ps, CONTROL_SLOT),
             f"if @{mask}", f"    {CONTROL_SLOT} = ref {mask}",
             f"    {CONTROL_PARAMETER} = {CONTROL_FLAG}", "endif",
-        ])
-        after = [
-            *_restore(old_ps, CONTROL_SLOT), *restore_params,
         ]
+        after = [*_restore(old_ps, CONTROL_SLOT), *restore_params]
         if ttl:
-            before.extend([f"if {TTL_CONTROL}enabled && @{ttl_mask}",
-                           f"    {TTL_TEXTURE} = ref {ttl_mask}", "endif"])
+            ttl_mask = f"Resource{stem}TTLMask"
+            old_ttl = f"Resource{stem}SavedTTL"
+            self.sections[old_ttl] = []
+            size = self.settings["resolution"]
+            self.sections[ttl_mask] = _texture("R32G32B32A32_FLOAT", size)
+            combiner = f"CustomShader{stem}CombineTTL"
+            saved = [(f"Resource{stem}Saved{suffix}", register) for suffix, register in (
+                ("CoverageSRV", "cs-t118"), ("OpacitySRV", "cs-t119"), ("OpacityUAV", "cs-u0"),
+            )]
+            for resource, _ in saved:
+                self.sections[resource] = []
+            base_shader = f"res/object_dissolve/{self.tag}/burn.hlsl"
+            shader = self.asset("burn_ttl.hlsl", b"#define COMBINE_TTL\n" + self.assets[base_shader])
+            self.sections[combiner] = [
+                f"cs = {shader}",
+                *[line for resource, register in saved for line in _save(resource, register)],
+                f"cs-t118 = ref {mask}", f"cs-t119 = ref {old_ttl}", f"cs-u0 = {ttl_mask}",
+                f"dispatch = {size // 8}, {size // 8}, 1",
+                *[line for resource, register in saved for line in _restore(resource, register)],
+            ]
+            before.extend([
+                f"z508 = {TTL_CONTROL}mask_channel", f"w508 = {TTL_CONTROL}mask_invert",
+                *_save(old_ttl, TTL_TEXTURE),
+                f"if {TTL_CONTROL}enabled && @{mask}", f"    run = {combiner}",
+                f"    if @{ttl_mask}", f"        {TTL_TEXTURE} = ref {ttl_mask}", "    endif", "endif",
+            ])
             after[0:0] = [
-                f"if @{TTL_TEXTURE} == @{ttl_mask}", f"    {TTL_TEXTURE} = ref {old_ttl}",
+                f"if @{ttl_mask} && @{TTL_TEXTURE} == @{ttl_mask}", f"    {TTL_TEXTURE} = ref {old_ttl}",
                 "endif", f"{old_ttl} = null",
             ]
         return before, after
@@ -243,9 +270,15 @@ class DrawEffect:
         ]
         return f"run = {name}"
 
-    def patch_glow(self, lines):
-        if self.mode != "DISSOLVE":
+    def finalize(self, lines, sections):
+        if self.mode == "PEEL":
+            self._write_peel_groups()
             return
+        if not any(name.startswith("shaderregexssmtdissolve_") for name in sections):
+            self._pixel_regex()
+        self._patch_glow(lines)
+
+    def _patch_glow(self, lines):
         for name, _, start, end in find_sections(lines):
             if not name.lower().startswith("customshadergeoglowmask"):
                 continue
@@ -274,7 +307,7 @@ class DrawEffect:
                 self.assets[relative] = text.encode("utf-8")
                 lines[index] = _indent(lines[index]) + f"ps = {relative}"
 
-    def _peel(self, stem, draw, ib, section_name, sections, progress, reverse):
+    def _peel(self, stem, draw, ib, section_name, sections, switch_group, progress, reverse):
         count, start, base = draw.args
         if not ib or count % 3:
             return None
@@ -282,7 +315,10 @@ class DrawEffect:
         if not identity:
             return None
         mesh_id = identity["hex"]
-        streams = [sections.get(f"resource{mesh_id}{name}", ()) for name in ("position", "texcoord", "blend")]
+        lod_match = LOD_SUFFIX.search(ib) or LOD_SUFFIX.search(section_name)
+        lod = lod_match[0].lower() if lod_match else ""
+        stream_names = [f"resource{mesh_id}{kind}" for kind in ("position", "texcoord", "blend")]
+        streams = [sections.get(name + lod, sections.get(name, ())) for name in stream_names]
         strides = [int(_field(resource, "stride") or 0) for resource in streams]
         if any(name.startswith("resourcezzmergedskeleton_") for name in sections):
             # The merged palette has already been consumed by the deform pass.
@@ -299,37 +335,21 @@ class DrawEffect:
         index_path, position_path = (self.root / path.replace("\\", "/") for path in filenames)
         if not (index_path.is_file() and position_path.is_file()):
             return None
-        indices = np.fromfile(index_path, dtype="<u4", count=count, offset=start * 4)
-        if len(indices) != count:
-            return None
-        positions = np.fromfile(position_path, dtype="<f4")
-        if len(positions) % (strides[0] // 4):
-            return None
-        positions = positions.reshape(-1, strides[0] // 4)
-        runtime_indices = indices.astype(np.int64) + base
-        if not len(positions) or runtime_indices.min() < 0 or runtime_indices.max() > np.iinfo(np.uint32).max:
-            return None
-        required_rows = int(runtime_indices.max()) + 1
-        # Redirected SOs prepend rows to the carrier's original vertex data.
-        # The bind-pose buffer is usually local, whereas every live IA stream
-        # sees the effective index after DrawIndexed adds BaseVertexLocation.
-        bind_indices = indices if indices.max() < len(positions) else runtime_indices
-        if bind_indices.max() >= len(positions):
-            return None
-        centers = positions[bind_indices.reshape(-1, 3), :3].mean(axis=1)
-        depths = centers @ self.settings["direction"]
-        if not np.all(np.isfinite(depths)):
-            return None
-        # Stable total order also gives a deterministic sequence on a flat mesh.
-        order = np.argsort(depths, kind="stable")
-        ranks = np.empty(len(order), dtype="<u4")
-        ranks[order] = np.arange(len(order), dtype="<u4")
-        faces = np.column_stack((runtime_indices.reshape(-1, 3), ranks)).astype("<u4", copy=False)
+        group = self.peel_groups[lod, switch_group]
+        source = index_path, position_path, strides[0], draw.args
+        geometry = group.get(source)
+        if geometry is None:
+            geometry = self._read_peel_geometry(index_path, position_path, strides[0] // 4, draw.args)
+            if geometry is None:
+                return None
+            group[source] = geometry
+        required_rows = int(geometry.indices.max()) + 1
 
         src = f"Resource{stem}Faces"
         changed_ib = f"Resource{stem}IB"
+        faces_path = self.asset(stem + "_faces.buf", b"")
         self.sections[src] = ["type = StructuredBuffer", "stride = 16",
-                              f"filename = {self.asset(stem + '_faces.buf', faces.tobytes())}"]
+                              f"filename = {faces_path}"]
         expanded_indices = np.zeros(start + count, dtype="<u4")
         output_base = max(base, 0)
         expanded_indices[start:] = np.arange(count, dtype="<u4") + (output_base - base)
@@ -343,11 +363,8 @@ class DrawEffect:
             defs[key.upper()] = f"{self.settings[key]:.8f}"
         x, y, z = self.settings["direction"]
         defs["PEEL_DIRECTION"] = f"float3({x:.9f}, {y:.9f}, {z:.9f})"
-        shader = self.asset(
-            f"{stem}.hlsl",
-            "".join(f"#define {key} {value}\n" for key, value in defs.items()).encode()
-            + (SHADER_FOLDER / "peel.hlsl").read_bytes(),
-        )
+        shader = self.asset(f"{stem}.hlsl", b"")
+        geometry.outputs.append((faces_path, shader, defs, progress))
         name = f"CustomShader{stem}Expand"
         saved_ib = f"Resource{stem}SavedIB"
         self.sections[saved_ib] = []
@@ -407,3 +424,54 @@ class DrawEffect:
         before.extend([f"if {' && '.join(checks)}",
                        f"    run = {name}", *(f"    {line}" for line in swaps), "endif"])
         return before, after
+
+    def _read_peel_geometry(self, index_path, position_path, position_words, args):
+        count, start, base = args
+        indices = np.fromfile(index_path, dtype="<u4", count=count, offset=start * 4)
+        if len(indices) != count:
+            return None
+        positions = np.fromfile(position_path, dtype="<f4")
+        if len(positions) % position_words:
+            return None
+        positions = positions.reshape(-1, position_words)
+        runtime_indices = indices.astype(np.int64) + base
+        if not len(positions) or runtime_indices.min() < 0 or runtime_indices.max() > np.iinfo(np.uint32).max:
+            return None
+        # The live IA streams use BaseVertexLocation even when the bind-pose
+        # buffer is local to the carrier.
+        bind_indices = indices if indices.max() < len(positions) else runtime_indices
+        if bind_indices.max() >= len(positions):
+            return None
+        centers = positions[bind_indices.reshape(-1, 3), :3].mean(axis=1)
+        depths = centers @ self.settings["direction"]
+        if not np.all(np.isfinite(depths)):
+            return None
+        return PeelGeometry(runtime_indices.reshape(-1, 3), depths)
+
+    def _write_peel_groups(self):
+        shader_source = (SHADER_FOLDER / "peel.hlsl").read_bytes()
+        for group in self.peel_groups.values():
+            if not group:
+                continue
+            depths = np.concatenate([geometry.depths for geometry in group.values()])
+            ranks = np.empty(len(depths), dtype="<u4")
+            ranks[np.argsort(depths, kind="stable")] = np.arange(len(depths), dtype="<u4")
+            geometries = list(group.values())
+            splits = np.cumsum([len(geometry.depths) for geometry in geometries[:-1]])
+            ranks_by_geometry = list(zip(geometries, np.split(ranks, splits)))
+            # Keep one spatial ordering per switch and use the rank range of the
+            # faces played by each choice to set its animation endpoints.
+            bounds = {}
+            for geometry, face_ranks in ranks_by_geometry:
+                low, high = int(face_ranks.min()), int(face_ranks.max())
+                for _, _, _, progress in geometry.outputs:
+                    first, last = bounds.get(progress, (low, high))
+                    bounds[progress] = min(low, first), max(high, last)
+            for geometry, face_ranks in ranks_by_geometry:
+                faces = np.column_stack((geometry.indices, face_ranks)).astype("<u4").tobytes()
+                for faces_path, shader_path, defines, progress in geometry.outputs:
+                    self.assets[faces_path] = faces
+                    first, last = bounds[progress]
+                    definitions = {**defines, "FIRST_RANK": first, "RANK_SPAN": last - first + 1}
+                    header = "".join(f"#define {key} {value}\n" for key, value in definitions.items()).encode()
+                    self.assets[shader_path] = header + shader_source

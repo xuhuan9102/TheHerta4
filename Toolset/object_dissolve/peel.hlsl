@@ -52,13 +52,15 @@ void main(uint3 id : SV_DispatchThreadID)
     float3 a = Position(data.x), b = Position(data.y), c = Position(data.z);
     float3 center = (a + b + c) / 3;
     float4 state = IniParams[508];
-    float rank = (data.w + 0.5) / FACE_COUNT;
+    float phaseRank = (float)(data.w - FIRST_RANK);
+    float rank = (phaseRank + 0.5) / (RANK_SPAN - 0.5);
     bool reveal = state.z != 0;
     float age = state.y * (DURATION + FALL_TIME) - rank * DURATION;
-    float growth = saturate((float)data.w + 1 - state.y * FACE_COUNT);
+    float growth = saturate(phaseRank + 1 - state.y * RANK_SPAN);
+    bool detached = !reveal && age >= 0;
     float scale = reveal ? growth : 1;
     float3 displacement = 0;
-    if (!reveal && age > 0)
+    if (detached)
     {
         float shrink = saturate(1 - age / SHRINK_TIME);
         float fade = saturate(1 - age / FADE_TIME);
@@ -75,12 +77,12 @@ void main(uint3 id : SV_DispatchThreadID)
         uint src = data[corner];
         uint dst = OUTPUT_BASE + face * 3 + corner;
         float3 relative = (corner == 0 ? a : corner == 1 ? b : c) - center;
-        if (!reveal && age > 0)
+        if (detached)
         {
             float sign = (data.w & 1) ? 1 : -1;
             relative = Rotate(relative, normalize(float3(0.73, 0.31, 0.61)), age * SPIN * sign);
         }
-        bool intact = reveal ? scale == 1 : age <= 0;
+        bool intact = reveal ? scale == 1 : !detached;
         uint3 xyz = intact
             ? uint3(PositionIn[src * POSITION_WORDS], PositionIn[src * POSITION_WORDS + 1], PositionIn[src * POSITION_WORDS + 2])
             : asuint(center + relative * scale + displacement);

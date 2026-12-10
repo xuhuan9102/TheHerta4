@@ -85,6 +85,12 @@ class ModelShaderReplaceMappingTests(unittest.TestCase):
 
         model_module.validate_postprocess_node_constraints(nodes)
 
+    def test_blueprint_validation_allows_two_object_dissolve_nodes(self):
+        nodes = [types.SimpleNamespace(bl_idname="SSMTNode_PostProcess_Dissolve", name=name, mute=False)
+                 for name in ("Clothing Dissolve", "Accessories Dissolve")]
+
+        model_module.validate_postprocess_node_constraints(nodes)
+
     def test_blueprint_validation_runs_active_postprocess_export_validator(self):
         def reject_invalid_configuration():
             raise ValueError("点击导出冷启动最多支持 8 个不同区域")
