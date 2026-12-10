@@ -24,6 +24,7 @@ from ..common.zzmi_bone_matrix_playback import (
     merge_pose_clips,
     native_palette_size,
     snapshot_settings,
+    static_chain_slots,
     variable_name,
 )
 from ..common.zzmi_bone_matrix_snapshot import DEFAULT_CB1_KEY, DEFAULT_CB1_VARIABLE, hotkey_value
@@ -37,6 +38,7 @@ from .node_postprocess_base import SSMTNode_PostProcess_Base
 from .node_postprocess_comment_cleanup import SSMTNode_PostProcess_CommentCleanup
 
 NODE_IDNAME = "SSMTNode_PostProcess_BoneMatrix"
+_BONE_PATH = re.compile(r'pose\.bones\["([^"]+)"\]')
 
 
 def _armatures_only(_node, obj):
@@ -110,9 +112,51 @@ def _direct_parent_slots(bones, armature, scene):
     return result
 
 
-def bake_pose_frames(context, armature, first_frame: int, last_frame: int) -> BoneMatrixClip:
+def _at_rest(basis) -> bool:
+    """A bone whose local pose is the identity keeps whatever pose it was exported with."""
+    for row in range(3):
+        for column in range(4):
+            expected = 1.0 if row == column else 0.0
+            if abs(basis[row][column] - expected) > 1e-5:
+                return False
+    return True
+
+
+def _authored_bones(armature) -> set[str]:
+    """Bone names the author animates, so untouched bones can keep the game's motion."""
+    names = {bone.name for bone in _numbered_bones(armature).values()}
+    authored = set()
+    for pose_bone in armature.pose.bones:
+        if pose_bone.name in names and pose_bone.constraints:
+            authored.add(pose_bone.name)
+    animation = armature.animation_data
+    if animation is None:
+        return authored
+    curves = []
+    if animation.action is not None:
+        from .anim_driver_preview import iter_action_fcurves
+
+        curves.extend(iter_action_fcurves(animation.action))
+    curves.extend(animation.drivers)
+    for curve in curves:
+        match = _BONE_PATH.match(str(getattr(curve, "data_path", "") or ""))
+        if match and match[1] in names:
+            authored.add(match[1])
+    return authored
+
+
+def bake_pose_frames(
+    context, armature, first_frame: int, last_frame: int, protected=(), pinned=(),
+) -> BoneMatrixClip:
+    """Sample every numbered bone, leaving chains with no authored motion to the game.
+
+    ``protected`` lists slots that must stay authored even when they never move, such as
+    bones that drive physics bodies. ``pinned`` lists slots the user explicitly kept on
+    the game's own matrix by linking them to themselves.
+    """
     bones = _numbered_bones(armature)
     slots = tuple(bones)
+    authored = _authored_bones(armature)
     names = {bone.name for bone in bones.values()}
     inferred_anchor = next(
         (slot for slot, bone in bones.items() if bone.parent is None or bone.parent.name not in names),
@@ -134,6 +178,8 @@ def bake_pose_frames(context, armature, first_frame: int, last_frame: int) -> Bo
     previous_subframe = scene.frame_subframe
     mirror = Matrix.Diagonal((-1.0, 1.0, 1.0, 1.0)) if _mirror_x(armature) else None
     matrices = np.empty((frame_count, len(slots), 3, 4), dtype="<f4")
+    rigid = {slot for slot, bone in bones.items() if bone.name not in authored}
+    posed = set()
     pivot = None
     try:
         scene.frame_set(first_frame)
@@ -158,12 +204,19 @@ def bake_pose_frames(context, armature, first_frame: int, last_frame: int) -> Bo
                 if mirror is not None:
                     matrix = mirror @ matrix @ mirror
                 matrices[index, track] = np.asarray(matrix)[:3]
+                if slot in rigid and slot not in posed and not _at_rest(pose.matrix_basis):
+                    posed.add(slot)
     finally:
         scene.frame_set(previous_frame, subframe=previous_subframe)
     if not np.isfinite(matrices).all():
         raise ValueError("骨架求值得到了无效的蒙皮矩阵")
-    parents = attachment_slots(slots, _direct_parent_slots(bones, armature, scene), anchor)
-    return BoneMatrixClip(slots, anchor, first_frame, frame_count, matrices.tobytes(), pivot, parents)
+    hierarchy = _direct_parent_slots(bones, armature, scene)
+    automatic = static_chain_slots(slots, rigid - posed - set(protected) - {anchor}, hierarchy)
+    native = frozenset(slot for slot in pinned if slot in bones) | frozenset(automatic - set(protected))
+    parents = attachment_slots(slots, hierarchy, anchor, native)
+    return BoneMatrixClip(
+        slots, anchor, first_frame, frame_count, matrices.tobytes(), pivot, parents, native_slots=native,
+    )
 
 
 class SSMT_BoneMatrixParentLink(bpy.types.PropertyGroup):
@@ -564,6 +617,7 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
         if rig is not None and rig.armature is not None:
             rigs.prop(rig, "attachment_slot")
             rigs.label(text="父骨覆盖（全局顶点组编号）")
+            rigs.label(text="父骨填子骨自身表示不替换，沿用游戏原本的骨骼矩阵", icon="INFO")
             row = rigs.row()
             row.template_list(SSMT_UL_BoneMatrixParents.__name__, "", rig, "parent_links", rig, "parent_index", rows=2)
             self._list_controls(row, "PARENT")
@@ -624,16 +678,22 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
                         parents[slot] = item.attachment_slot
                 manual_parents.add(item.attachment_slot)
             edited = set()
+            native = set()
             for link in item.parent_links:
                 if link.child_slot not in bones:
                     raise ValueError(f"父骨覆盖找不到子骨 {link.child_slot}")
-                if link.child_slot == link.parent_slot or link.child_slot in edited:
-                    raise ValueError(f"子骨 {link.child_slot} 的父骨覆盖重复或指向了自己")
+                if link.child_slot in edited:
+                    raise ValueError(f"子骨 {link.child_slot} 的父骨覆盖重复")
+                if link.child_slot == link.parent_slot:
+                    # 指向自己表示这根骨不替换：沿用游戏原本的骨骼矩阵。
+                    native.add(link.child_slot)
+                    edited.add(link.child_slot)
+                    continue
                 parents[link.child_slot] = link.parent_slot
                 manual_parents.add(link.parent_slot)
                 edited.add(link.child_slot)
             bone_order(bones, parents)
-            result.append((item, parents, source, manual_parents))
+            result.append((item, parents, source, manual_parents, native))
         return result
 
     def _layer_controls(self):
@@ -687,9 +747,12 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
         if not rigs:
             export_cb1_snapshot(expected, snapshot_settings(self.cb1_variable, self.cb1_key))
             return
+        physics_slots = {item.slot for item in self.physics_bodies if item.kind == "DYNAMIC"}
         clips = [
-            bake_pose_frames(bpy.context, item.armature, self.frame_start, self.frame_end)
-            for item, _, _, _ in rigs
+            bake_pose_frames(
+                bpy.context, item.armature, self.frame_start, self.frame_end, physics_slots, pinned,
+            )
+            for item, _, _, _, pinned in rigs
         ]
         native_capacity = native_palette_size(expected)
         output_tree = GlobalConfig._get_output_blueprint_tree() or self.id_data
@@ -700,14 +763,15 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
         if self.rigs or has_drag or self.physics_bodies or any(slot >= native_capacity for clip in clips for slot in clip.slots):
             slots = tuple(sorted({slot for clip in clips for slot in clip.slots}))
             reference = next((clip for clip in clips if clip.pivot is not None and clip.anchor < native_capacity), clips[0])
-            manual_parents = tuple(sorted({parent for _, _, _, parents in rigs for parent in parents}))
+            manual_parents = tuple(sorted({parent for _, _, _, parents, _ in rigs for parent in parents}))
             clip = BoneMatrixClip(
                 slots, reference.anchor, reference.first_frame, reference.frame_count, b"",
                 reference.pivot, manual_parents=manual_parents,
+                native_slots=frozenset(slot for clip in clips for slot in clip.native_slots),
             )
             layers = [
                 BoneMatrixLayer(baked, parents, source, *control)
-                for baked, (_, parents, source, _), control in zip(
+                for baked, (_, parents, source, _, _), control in zip(
                     clips, rigs,
                     self._layer_controls() if self.rigs else [
                         (variable_name(self.play_variable), variable_name(self.frame_variable),
@@ -733,7 +797,7 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
                 physics=physics,
             )
             return
-        _, hierarchy, source_hierarchy, manual_parents = rigs[0]
+        _, hierarchy, source_hierarchy, manual_parents, _ = rigs[0]
         clip = merge_pose_clips(clips, hierarchy, source_hierarchy, sorted(manual_parents))
         export_clip(
             expected, variable_name(self.play_variable), variable_name(self.frame_variable), clip,

@@ -110,6 +110,81 @@ def test_private_skinning_follows_own_ib_merged_skin_output():
     assert "vb0 = ref ResourceSSMTBoneMatrixRenderOriginalVB" in render
 
 
+@pytest.mark.parametrize("lod", ["", "_LOD1"])
+def test_split_native_capture_uses_own_replay_palette_for_both_slots(lod):
+    draw_ib = "95de0d39"
+    own = f"ResourceZZPaletteConv_C0_s1{lod}"
+    other = f"ResourceZZPaletteConv_C1_s1{lod}"
+    section = f"TextureOverride_VB_{draw_ib}_{draw_ib}_Position"
+    occurrence = "$lod1_zz_ms_occ_0" if lod else "$zz_ms_occ_0"
+    seen = "$lod1_zz_ms_seen_0" if lod else "$zz_ms_seen_0"
+    position = f"Resource{draw_ib}Position{lod}"
+    _, _, render = INI.partition("[TextureOverride_Render]")
+    source = f"""[{section}_NativePalette{lod}]
+hash = 01234567
+match_priority = -100
+if so0 !== null && vs-t0 !== null
+    {occurrence} = {occurrence} + 1
+    if {occurrence} == 1
+        ResourceZZPalette_{draw_ib}_s1{lod} = copy vs-t0 unless_null
+    else
+        ResourceZZPalette_{draw_ib}_s2{lod} = copy vs-t0 unless_null
+    endif
+endif
+
+[TextureOverride_Unrelated{lod}]
+hash = 01234567
+vs-t0 = {other}
+
+[{section}{lod}]
+hash = 01234567
+vb0 = {position}
+vs-t0 = {own}
+handling = skip
+if {occurrence} == 2
+    vs-t0 = ResourceZZPaletteConv_C0_s2{lod}
+    draw = 3, 0
+endif
+if {seen}1 > 0
+    vs-t0 = {other}
+    draw = 9, 0
+endif
+if {seen}2 > 0
+    vs-t0 = ResourceZZPaletteConv_C1_s2{lod}
+    draw = 9, 0
+endif
+
+[ResourceZZPaletteConv_C0_s2{lod}]
+array = 15
+[{other}]
+array = 15
+[ResourceZZPaletteConv_C1_s2{lod}]
+array = 15
+[CustomShaderAuthoredShape{lod}]
+{position} = ref cs-u5
+
+[TextureOverride_Render{lod}]{render.replace(PALETTE, own)}"""
+    for kind in ("Position", "Blend"):
+        source = source.replace(f"Bind{kind}_{draw_ib}]", f"Bind{kind}_{draw_ib}{lod}]")
+
+    result, _ = playback._configuration_text(
+        source, "$switch", "$frame", clip(), extra_draws={(draw_ib, lod.removeprefix("_").lower()): {0}},
+    )
+
+    capture = result.split(f"[{section}_NativePalette{lod}]")[1].split("[", 1)[0]
+    replay = result.split(f"[{section}{lod}]")[1].split("[", 1)[0]
+    render = result.split(f"[TextureOverride_Render{lod}]")[1].split("[", 1)[0]
+    for slot in (1, 2):
+        resource = f"ResourceSSMTBoneMatrixRender{slot - 1}"
+        assert f"        {resource}SO = ref so0" in capture
+        assert f"        {resource}MorphedPosition = copy {position}" in capture
+        assert f"{seen}{slot} > 0 && @vb0 === @{resource}SO" in render
+        assert f"vb0 = ref {resource}Output" in render
+        assert f"cs-t92 = ref ResourceZZPaletteConv_C0_s{slot}{lod}" in result
+    assert "ResourceSSMTBoneMatrix" not in replay
+    assert "cs-t92 = ref ResourceZZPaletteConv_C1_" not in result
+
+
 def test_playback_defaults_share_names_with_an_animation_driver():
     content = playback._configuration_text(INI, "$switch", "$pose_frame", clip())[0]
     driver_block = "[Constants]\nglobal persist $pose_frame = 1\n"
@@ -365,6 +440,23 @@ def test_multi_rig_rejects_duplicate_slots_and_manual_parent_cycles():
         playback.merge_pose_clips([clip_1, clip_2], {3: 4, 4: 3}, {})
 
 
+def test_resting_chain_keeps_the_game_matrix_and_poses_only_its_own_chain():
+    # 2 rests above a resting 1, so both keep the game's motion. 4 lifts 3, so neither
+    # 3 nor its resting child 5 may be handed back: a native 5 would follow the game's 3.
+    hierarchy = {1: 0, 2: 1, 3: 0, 4: 3, 5: 4}
+    native = playback.static_chain_slots((1, 2, 3, 4, 5), {1, 2, 5}, hierarchy)
+    assert native == frozenset({1, 2})
+    parents = playback.attachment_slots((1, 2, 3, 4, 5), hierarchy, 0, native)
+    # The three posed bones hang back on the authored root, not on a native slot.
+    assert parents[2:] == (0, 0, 0)
+
+
+def test_silent_slot_anchors_children_instead_of_being_replaced():
+    # Slot 1 keeps the game's matrix, so 3 must hang off it rather than off nothing.
+    parents = playback.attachment_slots((3, 4), {3: 2, 4: 3, 2: 1, 1: 0}, 0, frozenset({2}))
+    assert parents == (2, 2)
+
+
 def _rotation(degrees):
     angle = np.deg2rad(degrees)
     c, s = np.cos(angle), np.sin(angle)
@@ -473,6 +565,19 @@ def test_extension_coverage_ignores_gaps_above_original_range_and_validates_pare
     unattached = layered.BoneMatrixLayer(clip, {}, {}, "$active", "$frame", True, 0)
     with pytest.raises(ValueError, match="新增骨骼 4 需要通过父骨链挂接"):
         layered.pack_layers((unattached,), 2, clip)
+
+
+def test_native_slot_keeps_the_game_matrix_and_still_anchors_children():
+    clip = playback.BoneMatrixClip((0, 1, 4), 0, 0, 1, bytes(3 * 48), (0, 0, 1),
+                                   native_slots=frozenset({1}))
+    layer = layered.BoneMatrixLayer(clip, {4: 1}, {}, "$active", "$frame", True, 0)
+    packed = layered.pack_layers((layer,), 2, clip)
+    candidates = dict(packed.assets)["SSMTBoneMatrixLayerCandidates.buf"]
+    # Slot 1 stays on the game's own matrix, so it contributes no candidate track;
+    # slot 4 is still packed and may anchor on that untouched parent.
+    assert np.frombuffer(candidates, "<u4").tolist() == [0, 1]
+    ranges = np.frombuffer(dict(packed.assets)["SSMTBoneMatrixLayerRanges.buf"], "<u4").reshape(-1, 2)
+    assert ranges[1].tolist() == [1, 0] and ranges[4].tolist() == [1, 1]
 
 
 def test_physics_runs_after_pose_resolution_and_before_private_skinning(tmp_path):

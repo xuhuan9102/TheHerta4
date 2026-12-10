@@ -341,8 +341,8 @@ def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved):
             authored_parent = authored_parent.parent
         if authored_parent is not None:
             parents[slot] = int(authored_parent.name)
-    for _, hierarchy, _, _ in rigs:
-        parents.update(hierarchy)
+    for entry in rigs:
+        parents.update(entry[1])
 
     settings = {}
     for item in node.physics_bodies:

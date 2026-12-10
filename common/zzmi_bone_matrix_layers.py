@@ -141,6 +141,11 @@ def pack_layers(layers, native_capacity, reference_clip):
     frames = []
     capacity = max(native_capacity, max(slot for layer in layers for slot in layer.clip.slots) + 1)
     candidates = [[] for _ in range(capacity)]
+    # Only a slot the game itself animates can keep the game's matrix. An extra slot has no
+    # native entry to read, so it is always baked and keeps its authored parent chain.
+    silent = frozenset(
+        slot for layer in layers for slot in layer.clip.native_slots if slot < native_capacity
+    )
     for layer_index, layer in enumerate(layers):
         clip = layer.clip
         if (clip.first_frame, clip.frame_count) != (reference_clip.first_frame, reference_clip.frame_count):
@@ -153,6 +158,8 @@ def pack_layers(layers, native_capacity, reference_clip):
             parent = layer.hierarchy.get(slot, -1)
             if parent >= capacity:
                 raise ValueError(f"父骨编号 {parent} 超出导出的全局顶点组范围")
+            if slot in silent:
+                continue
             pose = poses[:, track]
             source = pose_indices.get(layer.source_hierarchy.get(slot))
             if source is not None:
@@ -180,8 +187,9 @@ def pack_layers(layers, native_capacity, reference_clip):
             raise ValueError(f"新增骨骼 {slot} 需要通过父骨链挂接到原生骨骼")
     coverage = ()
     native_candidates = candidates[:native_capacity]
-    if reference_clip.pivot is not None and 0 <= reference_clip.anchor < native_capacity and all(native_candidates):
-        possible = {tuple(sorted({tracks[track][0] for track in choices})) for choices in native_candidates}
+    edited = [choices for slot, choices in enumerate(native_candidates) if slot not in silent]
+    if reference_clip.pivot is not None and 0 <= reference_clip.anchor < native_capacity and all(edited):
+        possible = {tuple(sorted({tracks[track][0] for track in choices})) for choices in edited}
         coverage = tuple(sorted(group for group in possible if not any(
             set(other) < set(group) for other in possible
         )))

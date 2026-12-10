@@ -53,11 +53,12 @@ class BoneMatrixClip:
     pivot: tuple[float, float, float] | None = None
     parents: tuple[int, ...] | None = None
     manual_parents: tuple[int, ...] = ()
+    native_slots: frozenset[int] = frozenset()
 
 
-def attachment_slots(slots, direct_parents, root):
+def attachment_slots(slots, direct_parents, root, native_slots=frozenset()):
     """Select the nearest live parent above each connected authored chain."""
-    authored = set(slots)
+    authored = set(slots) - set(native_slots)
     result = []
     for slot in slots:
         visited = {slot}
@@ -67,6 +68,27 @@ def attachment_slots(slots, direct_parents, root):
             parent = direct_parents.get(parent, -1)
         result.append(parent if parent >= 0 and parent not in visited else root)
     return tuple(result)
+
+
+def static_chain_slots(slots, rigid, hierarchy):
+    """Keep bones whose whole authored chain sits at rest, so the game may drive them.
+
+    A bone left native reads the game's own matrix, so a native bone under a replaced
+    parent would follow the game's parent instead of the authored one. Only chains in
+    which every member is at rest can stay native without mixing the two skeletons.
+    """
+    members = set(slots)
+    rigid = set(rigid)
+    native = set()
+    for slot in sorted(members):
+        chain = {slot}
+        parent = hierarchy.get(slot, -1)
+        while parent in members and parent not in chain:
+            chain.add(parent)
+            parent = hierarchy.get(parent, -1)
+        if chain <= rigid:
+            native.add(slot)
+    return frozenset(native)
 
 
 def variable_name(value: str) -> str:
@@ -112,6 +134,7 @@ def merge_pose_clips(clips, hierarchy, source_hierarchy, manual_parents=()):
     first = clips[0]
     if any((clip.first_frame, clip.frame_count) != (first.first_frame, first.frame_count) for clip in clips):
         raise ValueError("多个骨架需要使用相同的采样帧范围")
+    native = frozenset(slot for clip in clips for slot in clip.native_slots)
     slots = tuple(sorted(slot for clip in clips for slot in clip.slots))
     if len(slots) != len(set(slots)):
         raise ValueError("多个骨架替换了同一个全局骨骼编号")
@@ -151,7 +174,7 @@ def merge_pose_clips(clips, hierarchy, source_hierarchy, manual_parents=()):
     matrices = np.stack([rebased.get(slot, by_slot[slot]) for slot in slots], axis=1).astype("<f4", copy=False)
     return BoneMatrixClip(
         slots, reference.anchor, first.first_frame, first.frame_count, matrices.tobytes(), reference.pivot,
-        attachment_slots(slots, hierarchy, reference.anchor), tuple(manual_parents),
+        attachment_slots(slots, hierarchy, reference.anchor, native), tuple(manual_parents), native,
     )
 
 
@@ -242,7 +265,7 @@ def _configuration_text(
             raise ValueError("手动父骨编号超出导出的全局顶点组范围")
         table = [0xFFFFFFFF] * capacity
         for track, slot in enumerate(clip.slots):
-            if slot < capacity:
+            if slot < capacity and slot not in clip.native_slots:
                 table[slot] = track
         if layers:
             defaults.extend(layers.constants(f"; {_TAG} default"))

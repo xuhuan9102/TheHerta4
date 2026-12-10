@@ -26,7 +26,12 @@ _CAPTURE = re.compile(
     r"^([ \t]*)ResourceZZPalette_([0-9a-f]{8})_s(\d+)(?:_(LOD\d+))?\s*=\s*copy vs-t0\b",
     re.IGNORECASE,
 )
-_PALETTE = re.compile(r"^\s*vs-t0\s*=\s*(?:ref\s+)?(ResourceZZ\w+_s(\d+)(?:_LOD\d+)?)\s*$", re.IGNORECASE)
+_PALETTE = re.compile(
+    r"^(?P<indent>[ \t]*)vs-t0\s*=\s*(?:ref\s+)?"
+    r"(?P<resource>(?P<family>ResourceZZ\w+)_s(?P<slot>\d+)(?:_LOD\d+)?)\s*$",
+    re.IGNORECASE,
+)
+_NATIVE_PALETTE_SUFFIX = re.compile(r"_nativepalette(?=_(?:lod\d+)$|$)")
 _OCCURRENCE = re.compile(r"\$([a-z0-9_]*?)zz_ms_occ_(\d+)\b", re.IGNORECASE)
 _IB = re.compile(r"^\s*hash\s*=\s*([0-9a-f]{8})\s*$", re.IGNORECASE)
 _LOD_SUFFIX = re.compile(r"_(LOD\d+)$", re.IGNORECASE)
@@ -64,7 +69,7 @@ class RenderBinding:
     palette: str
     seen: str
     sites: list[tuple[int, str]]
-    live_position: bool
+    position_source: str | None
 
     @property
     def resource(self):
@@ -148,39 +153,66 @@ def _anchor_native_expressions_to_blend(lines):
     return output
 
 
+def _replay_palettes(area, capacities, split):
+    palettes = [match for line in area if (match := _PALETTE.fullmatch(line))]
+    # An override may also replay other DrawIBs. The top-level binding selects
+    # which palette belongs to this override's geometry.
+    defaults = {match["family"].casefold() for match in palettes if split and not match["indent"]}
+    if len(defaults) > 1:
+        return {}
+    by_slot = defaultdict(set)
+    for match in palettes:
+        if (not defaults or match["family"].casefold() in defaults) and match["resource"].casefold() in capacities:
+            by_slot[match["slot"]].add(match["resource"])
+    return {key: next(iter(names)) for key, names in by_slot.items() if len(names) == 1}
+
+
 def _deform_bindings(lines, sections, capacities):
     published_positions = {
         match[1].casefold() for line in lines if (match := _PUBLISH_POSITION.fullmatch(line))
     }
+    sections_by_name = {name.casefold(): (start, end) for name, start, end in sections}
     bindings = {}
     for name, start, end in sections:
-        if not name.casefold().startswith("textureoverride"):
+        name = name.casefold()
+        if not name.startswith("textureoverride"):
             continue
         area = lines[start + 1:end]
-        live_position = any(
-            "run = customshaderzzminativeexpression_" in line.casefold()
-            or ((position := _POSITION_INPUT.fullmatch(line)) and position[1].casefold() in published_positions)
-            for line in area
-        )
         occurrence = _OCCURRENCE.search("\n".join(area))
         if occurrence is None:
             continue
-        palettes = defaultdict(set)
-        for line in area:
-            palette = _PALETTE.fullmatch(line)
-            if palette and palette[1].casefold() in capacities:
-                palettes[palette[2]].add(palette[1])
+        replay_name = _NATIVE_PALETTE_SUFFIX.sub("", name)
+        split = replay_name != name
+        replay = sections_by_name.get(replay_name)
+        if replay is None:
+            continue
+        replay_area = lines[replay[0] + 1:replay[1]] if split else area
+        palettes = _replay_palettes(replay_area, capacities, split)
+        position_inputs = {
+            pos[1].casefold(): pos[1] for line in replay_area
+            if (pos := _POSITION_INPUT.fullmatch(line)) and pos[1].casefold() in published_positions
+        }
+        inline_position = not split and (
+            position_inputs or any("run = customshaderzzminativeexpression_" in line.casefold() for line in area)
+        )
         for index in range(start + 1, end):
             capture = _CAPTURE.match(lines[index])
-            if capture and len(palettes[capture[3]]) == 1:
-                ib, lod, slot = capture[2].lower(), (capture[4] or "").lower(), capture[3]
-                key = ib, lod, slot
-                binding = bindings.setdefault(key, RenderBinding(
-                    len(bindings), ib, lod, slot,
-                    next(iter(palettes[capture[3]])),
-                    f"${occurrence[1]}zz_ms_seen_{occurrence[2]}{slot}", [], live_position,
-                ))
-                binding.sites.append((index, capture[1]))
+            if not capture:
+                continue
+            ib, lod, slot = capture[2].lower(), (capture[4] or "").lower(), capture[3]
+            palette = palettes.get(slot)
+            if not palette:
+                continue
+            # The early capture still has the game's vb0. The paired replay
+            # binds the published shape output by name.
+            position_name = f"resource{ib}position" + (f"_{lod}" if lod else "")
+            position_source = "vb0" if inline_position else position_inputs.get(position_name)
+            key = ib, lod, slot
+            binding = bindings.setdefault(key, RenderBinding(
+                len(bindings), ib, lod, slot, palette,
+                f"${occurrence[1]}zz_ms_seen_{occurrence[2]}{slot}", [], position_source,
+            ))
+            binding.sites.append((index, capture[1]))
     return bindings.values()
 
 
@@ -579,7 +611,7 @@ def _resources(bindings, assets, frame, clip, references, support_key, snapshot,
             "bind_flags = unordered_access vertex_buffer shader_resource", "misc_flags = none", "",
             f"[{resource}Write]", "type = Buffer", "stride = 4", "format = R32_FLOAT", "",
         ))
-        if binding.live_position:
+        if binding.position_source:
             position = resource + "MorphedPosition"
             result.extend((
                 f"[{position}]", "type = StructuredBuffer", "stride = 40",
@@ -787,8 +819,8 @@ def add_scoped_playback(text, play, frame, clip, capacities, native_slots, suppo
                 f"; {_TAG} begin instance association",
                 f"{binding.resource}SO = ref so0",
             )
-            if clip and binding.live_position:
-                captures += (f"{binding.resource}MorphedPosition = copy vb0",)
+            if clip and binding.position_source:
+                captures += (f"{binding.resource}MorphedPosition = copy {binding.position_source}",)
             insertions[index + 1] = [indent + command for command in (*captures, f"; {_TAG} end")]
     if full or snapshot or physics:
         constants = []
