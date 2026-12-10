@@ -51,7 +51,7 @@ float3 rounded_profile(uint edge, uint end, float3 core, float radius)
 Vertex main(uint id : SV_VertexID)
 {
     const uint edges = 63;
-    const uint verticesPerBody = 3 * edges * 2;
+    const uint primitiveVertices = 3 * edges * 2;
     Vertex result;
     result.position = float4(2, 2, 2, 1);
     result.color = 0;
@@ -59,18 +59,30 @@ Vertex main(uint id : SV_VertexID)
     Camera.GetDimensions(cameraRows);
     State.GetDimensions(stateRows);
     Capsules.GetDimensions(bodyRows);
+    uint bodyCount = bodyRows / 5u;
+    uint optionRows;
+    JointOptions.GetDimensions(optionRows);
+    uint compoundTable = optionRows > 0u ? (uint)JointOptions[0].w : 0u;
+    bool hasCompounds = compoundTable > 0u && compoundTable + 3u * bodyCount <= optionRows;
+    uint verticesPerBody = primitiveVertices;
+    if (hasCompounds)
+    {
+        uint packedStride = (uint)JointOptions[compoundTable].w;
+        // Files exported by the original 24-vertex path have a zero here.
+        verticesPerBody = packedStride == 0u ? 1056u : max(primitiveVertices, packedStride);
+    }
     uint body = id / verticesPerBody;
+    uint localVertex = id % verticesPerBody;
     uint baseRow = 2u + body * 6u;
     if (cameraRows < 131u || stateRows <= baseRow + 5u || body * 5u >= bodyRows || State[0].y <= 0.0)
         return result;
     uint mode = (uint)Capsules[body * 5u].z;
-    uint shell = (id % verticesPerBody) / (edges * 2);
+    uint shell = localVertex / (edges * 2);
     float radius = State[baseRow+2u].w * (1.0 - 0.25 * shell);
     float4 axisLength = State[baseRow+4u];
-    if (radius <= 0.0)
+    if (State[baseRow+2u].w <= 0.0)
         return result;
     float3 p = State[baseRow].xyz;
-    uint bodyCount = bodyRows / 5u;
     uint offsetRow = 2u + 6u * bodyCount + max(bodyCount * bodyCount, 1u + 2u * bodyCount) + body;
     if (offsetRow < stateRows)
         p += State[offsetRow].xyz;
@@ -78,14 +90,49 @@ Vertex main(uint id : SV_VertexID)
     float h = axisLength.w;
     float3 x = normalize(cross(axis, abs(axis.y) < 0.85 ? float3(0,1,0) : float3(1,0,0)));
     float3 z = cross(axis, x);
-    uint edge = (id / 2u) % edges;
-    uint end = id % 2u;
-    uint optionRows;
-    JointOptions.GetDimensions(optionRows);
+    uint edge = (localVertex / 2u) % edges;
+    uint end = localVertex % 2u;
+    uint meshPiece = 0u, pieceCount = 0u;
+    if (hasCompounds)
+    {
+        float4 shape = JointOptions[compoundTable + 3u * body];
+        meshPiece = (uint)shape.x;
+        pieceCount = min((uint)shape.y, 8u);
+    }
+    if (pieceCount == 0u && localVertex >= primitiveVertices)
+        return result;
     float4 box = 0.0;
     if (optionRows >= 1u + 3u * bodyCount && JointOptions[0].z == 3.0)
         box = JointOptions[2u + 3u * body];
-    if (box.x > 0.0 && edge < 60u)
+    if (pieceCount > 0u)
+    {
+        uint wanted = localVertex / 2u;
+        bool found = false;
+        [loop] for (uint i = 0u; i < pieceCount && meshPiece > 0u && meshPiece + 1u < optionRows; ++i)
+        {
+            float4 spec = JointOptions[meshPiece + 1u];
+            uint lineCount = min((uint)spec.z, 1530u);
+            uint edgeStart = (uint)spec.w;
+            if (wanted < lineCount && edgeStart + wanted < optionRows)
+            {
+                uint vertex = (uint)JointOptions[edgeStart + wanted][end];
+                if (vertex < (uint)spec.x && meshPiece + 2u + vertex < optionRows)
+                {
+                    float scale = State[baseRow+2u].w / Capsules[body * 5u + 1u].w;
+                    float3 localPosition = JointOptions[meshPiece + 2u + vertex].xyz * scale;
+                    p += rotate_box_side(State[baseRow + 1u], localPosition);
+                    found = true;
+                }
+                break;
+            }
+            wanted -= lineCount;
+            meshPiece = (uint)spec.y;
+        }
+        if (!found)
+            return result;
+        shell = 0u;
+    }
+    else if (box.x > 0.0 && edge < 60u)
     {
         float scale = State[baseRow+2u].w / Capsules[body * 5u + 1u].w;
         box *= scale;

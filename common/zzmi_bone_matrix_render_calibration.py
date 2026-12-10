@@ -550,7 +550,7 @@ def _physics_preview(index, group, state, physics):
     output = "ResourceSSMTBonePhysicsPreviewTarget" + group
     view = "ResourceSSMTBonePhysicsPreviewView" + group
     registers = (("105", BODIES), ("106", state), ("107", camera),
-                 ("108", JOINT_OPTIONS if physics.has_boxes else "null"))
+                 ("108", JOINT_OPTIONS if physics.has_boxes or physics.has_compounds else "null"))
     lines = [
         f"[CommandListSSMTBonePhysicsPreview{index}]",
         f"if {frame} != frame_number || @o0 !== @{output} || @vs-cb0 !== @{view}",
@@ -565,7 +565,8 @@ def _physics_preview(index, group, state, physics):
     ]
     for slot, source in registers:
         lines.extend((f"ResourceSSMTBonePhysicsSavedVS{slot} = ref vs-t{slot}", f"vs-t{slot} = ref {source}"))
-    lines.append(f"draw = {len(physics.capsules) * 378}, 0")
+    vertices = physics.preview_vertices_per_body
+    lines.append(f"draw = {len(physics.capsules) * vertices}, 0")
     for slot, _ in reversed(registers):
         lines.extend((f"vs-t{slot} = ref ResourceSSMTBonePhysicsSavedVS{slot}", f"ResourceSSMTBonePhysicsSavedVS{slot} = null"))
     lines.append("")

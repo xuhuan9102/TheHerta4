@@ -30,8 +30,8 @@ from ..common.zzmi_bone_matrix_playback import (
 from ..common.zzmi_bone_matrix_snapshot import DEFAULT_CB1_KEY, DEFAULT_CB1_VARIABLE, hotkey_value
 from .export_helper import BlueprintExportHelper
 from .node_bone_physics import (
-    CLASSES as PHYSICS_CLASSES, SSMT_BonePhysicsBody, SSMT_BonePhysicsLink,
-    build_bone_physics, draw_physics, physics_controls,
+    CLASSES as PHYSICS_CLASSES, SSMT_BonePhysicsBody, SSMT_BonePhysicsLink, SSMT_BonePhysicsSelfEntry,
+    SSMT_BonePhysicsBatchSettings, build_bone_physics, draw_physics, physics_controls,
 )
 from . import node_bone_physics_viewport as physics_viewport
 from .node_postprocess_base import SSMTNode_PostProcess_Base
@@ -541,14 +541,17 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
         name="定身快捷键", description="可填写 Ctrl+Alt+B 等组合键，留空时通过变量控制", default=DEFAULT_CB1_KEY,
     )
     physics_bodies: bpy.props.CollectionProperty(type=SSMT_BonePhysicsBody)
+    physics_batch_settings: bpy.props.PointerProperty(type=SSMT_BonePhysicsBatchSettings, options={"HIDDEN"})
     physics_links: bpy.props.CollectionProperty(type=SSMT_BonePhysicsLink)
+    physics_self_colliders: bpy.props.CollectionProperty(type=SSMT_BonePhysicsSelfEntry)
+    physics_self_index: bpy.props.IntProperty(default=0, min=0)
     physics_link_index: bpy.props.IntProperty(default=0, min=0)
     physics_index: bpy.props.IntProperty(default=0, min=0)
     physics_viewport_shapes: bpy.props.BoolProperty(name="显示 Blender 胶囊", default=True,
                                                     update=physics_viewport.update_guide_visibility)
     physics_edit_capsules: bpy.props.BoolProperty(
-        name="编辑胶囊尺寸", default=False, update=physics_viewport.update_guide_visibility,
-        description="在物体模式选中胶囊并缩放，实时预览和导出读取该尺寸",
+        name="编辑碰撞体变换", default=False, update=physics_viewport.update_guide_visibility,
+        description="在物体模式移动或缩放碰撞体，实时预览和导出会读取变换",
     )
     physics_var: bpy.props.StringProperty(name="物理开关变量", default="$bone_physics_enabled")
     physics_debug_var: bpy.props.StringProperty(name="显示开关变量", default="$bone_physics_debug")
@@ -640,7 +643,7 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
         snapshot.label(text="定身（CB1 快照）")
         snapshot.prop(self, "cb1_variable")
         snapshot.prop(self, "cb1_key")
-        draw_physics(self, layout)
+        draw_physics(self, layout, context)
 
     def _physics_reserved_variables(self):
         controls = self._layer_controls() if self.rigs else [

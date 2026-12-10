@@ -873,7 +873,10 @@ def test_soft_link_buffer_uses_bind_length_and_rejects_duplicate_endpoints():
                                    True, False, 1., 0., soft_links=(link,))
     packed = dict(settings.assets())["SSMTBonePhysicsJointOptions.buf"]
     np.testing.assert_allclose(np.frombuffer(packed, "<f4").reshape(-1, 4), [
-        (2, 1, 0, 0), (.2, 0, 0, 0), (-1, 0, 0, 0), (0, 1, .25, 200), (8, 0, 0, 0),
+        (2, 1, 4, 0), (0, 0, 0, 0),
+        (.2, 0, 0, 1), (.3, .3, 0, 65535), (0, 0, 0, 0), (0, 0, 0, 0),
+        (-1, 0, 0, 1), (.3, .3, 0, 65535), (0, 0, 0, 0), (0, 0, 0, 0),
+        (0, 1, .25, 200), (8, 0, 0, 0),
     ])
     with pytest.raises(ValueError, match="重复"):
         replace(settings, soft_links=(link, replace(link, first=3, second=8))).assets()
@@ -886,7 +889,7 @@ def test_soft_link_buffer_uses_bind_length_and_rejects_duplicate_endpoints():
 def test_bone_physics_shader_capacity_matches_packed_rig(bodies, links, prefix):
     assets = (
         ("Bodies", bytes(80 * bodies)), ("Followers", b""), ("State", b""), ("AirDrag", b""),
-        ("JointOptions", struct.pack("<4f", bodies, links, 3, 0)),
+        ("JointOptions", struct.pack("<4f", bodies, links, 4, 0)),
     )
     assert physics.solver_shader_source(b"source", assets) == prefix + b"source"
 
@@ -918,55 +921,11 @@ def test_soft_link_transfers_motion_between_separate_bone_chains():
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Uses the DX11 WARP preview solver")
-def test_swept_collider_uses_the_soft_field_and_yields_to_deep_overlap():
-    renderer = importlib.import_module(package.__name__ + ".common.zzmi_bone_physics_preview_dx11")
-    collider = physics.Capsule(0, -1, 1, (0., 0., 0.), (0., 0., 1.), (0., 0., 0.),
-                               .1, .08, 1., 0., 0., 0., 1., sweep=True)
-    rigid = replace(collider, slot=1, mode=2, sweep=False)
-    settings = physics.BonePhysics((collider, rigid), (-1, 1), "$physics", "$debug", "", "", "",
-                                   True, False, 0., 8., use_substeps=False)
-    for depth, expect_contact in ((.175, True), (.13, False)):
-        solver = renderer.PreviewSolver(settings)
-        source = np.repeat(np.eye(4, dtype="<f4")[None, :3], 2, axis=0)
-        source[0, :2, 3] = (-.25, -depth)
-        try:
-            solver.step(source, 0., 0, 0, 0., 8.)
-            source[0, 0, 3] = .25
-            posed = solver.step(source, 1 / 60, 1, 0, 0., 8.)
-            assert (posed[1, 1, 3] > 1e-5) == expect_contact
-        finally:
-            solver.close()
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Uses the DX11 WARP preview solver")
-@pytest.mark.parametrize("initial_x, repels", [(-.25, True), (-.12, False)])
-def test_sweep_catches_entry_to_deep_overlap_without_pushing_an_existing_overlap(initial_x, repels):
-    renderer = importlib.import_module(package.__name__ + ".common.zzmi_bone_physics_preview_dx11")
-    collider = physics.Capsule(0, -1, 1, (0., 0., 0.), (0., 0., 1.), (0., 0., 0.),
-                               .1, .08, 1., 0., 0., 0., 1., sweep=True)
-    box = physics.RoundedBox((.08, .08, .04), (1., 0., 0.), .014)
-    skirt = replace(collider, slot=1, mode=2, radius=.04, half_segment=0., mass=.08,
-                    sweep=False, box=box, air_drag=0.)
-    settings = physics.BonePhysics((collider, skirt), (-1, 1), "$physics", "$debug", "", "", "",
-                                   True, False, 0., 8., use_substeps=False)
-    source = np.repeat(np.eye(4, dtype="<f4")[None, :3], 2, axis=0)
-    source[0, 0, 3] = initial_x
-    solver = renderer.PreviewSolver(settings)
-    try:
-        solver.step(source, 0., 0, 0, 0., 8.)
-        source[0, 0, 3] = -.075
-        posed = solver.step(source, 1 / 60, 1, 0, 0., 8.)
-        assert (posed[1, 0, 3] > 1e-5) == repels
-    finally:
-        solver.close()
-
-
-@pytest.mark.skipif(sys.platform != "win32", reason="Uses the DX11 WARP preview solver")
 @pytest.mark.parametrize("allow_deep_overlap", [True, False])
 def test_skirt_can_keep_contact_active_in_deep_overlap(allow_deep_overlap):
     renderer = importlib.import_module(package.__name__ + ".common.zzmi_bone_physics_preview_dx11")
     thigh = physics.Capsule(0, -1, 1, (0., 0., 0.), (0., 0., 1.), (0., 0., 0.),
-                            .1, .08, 1., 0., 0., 0., 1., sweep=True)
+                            .1, .08, 1., 0., 0., 0., 1.)
     panel = physics.Capsule(1, -1, 2, (.08, 0., 0.), (0., 0., 1.), (.08, 0., 0.),
                             .025, 0., .08, 0., 0., 0., 1., air_drag=0.,
                             box=physics.RoundedBox((.05, .08, .025), (1., 0., 0.), .01),

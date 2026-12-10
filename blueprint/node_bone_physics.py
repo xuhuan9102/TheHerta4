@@ -2,6 +2,7 @@
 
 import math
 import re
+import uuid
 
 import bpy
 from mathutils import Vector
@@ -9,12 +10,23 @@ from mathutils import Vector
 from ..common.zzmi_armature_reconstruction import WORKSPACE_IMPORT_RIG_MARKER
 from ..common.zzmi_bone_matrix_playback import variable_name
 from ..common.zzmi_bone_matrix_snapshot import hotkey_value
-from ..common.zzmi_bone_physics import BonePhysics, Capsule, RoundedBox, SoftLink, build_followers
+from ..common.zzmi_bone_physics import MAX_SELF_BODIES, BonePhysics, Capsule, RoundedBox, SoftLink, build_followers
 from . import node_bone_physics_viewport as viewport
+from .bone_physics_compound_source import bake_guide_shape, bake_source
+from .node_bone_physics_batch import (
+    SSMT_BonePhysicsBatchSettings, configure_batch_controls, draw_body_controls, selected_bodies,
+)
 
 
 class SSMT_BonePhysicsBody(bpy.types.PropertyGroup):
     viewport_object: bpy.props.PointerProperty(type=bpy.types.Object, options={"HIDDEN"})
+    # Set once a guide object was attached, so a later ``None`` means the user
+    # deleted it rather than that the guide was never built yet.
+    guide_attached: bpy.props.BoolProperty(options={"HIDDEN"})
+    body_id: bpy.props.StringProperty(options={"HIDDEN"})
+    saved_capsule_mesh: bpy.props.PointerProperty(type=bpy.types.Mesh, options={"HIDDEN"})
+    saved_box_mesh: bpy.props.PointerProperty(type=bpy.types.Mesh, options={"HIDDEN"})
+    saved_native_scale: bpy.props.FloatVectorProperty(size=3, default=(1., 1., 1.), options={"HIDDEN"})
     slot: bpy.props.IntProperty(name="骨骼编号", min=0, max=65535, update=viewport.update_capsule)
     kind: bpy.props.EnumProperty(name="类型", items=(
         ("COLLIDER", "碰撞胶囊", "跟随骨骼并对动态刚体施力"),
@@ -23,7 +35,12 @@ class SSMT_BonePhysicsBody(bpy.types.PropertyGroup):
     shape: bpy.props.EnumProperty(name="碰撞形状", items=(
         ("CAPSULE", "胶囊", "圆柱和半球组成的碰撞体"),
         ("BOX", "圆角长方盒", "用宽度、沿骨长和前后厚度覆盖碰撞区域"),
+        ("COMPOUND", "凸包", "长相奇怪的单个物体：用原始网格生成一个凸包"),
     ), default="CAPSULE", update=viewport.update_capsule)
+    compound_collection: bpy.props.PointerProperty(
+        name="凸包网格", type=bpy.types.Collection, update=viewport.update_capsule,
+        description="静止姿势下摆放的一个网格。它的顶点会生成凸包",
+    )
     box_size: bpy.props.FloatVectorProperty(
         name="方盒尺寸", size=3, default=(.16, .24, .19), min=.002, unit="LENGTH",
         description="骨骼局部 X 宽度、Y 沿骨长、Z 厚度", update=viewport.update_capsule,
@@ -41,7 +58,38 @@ class SSMT_BonePhysicsBody(bpy.types.PropertyGroup):
         description="相对空气的水平阻力系数（1/米），阻力随相对速度的平方增加",
     )
     stiffness: bpy.props.FloatProperty(name="关节回正", default=28.0, min=0.0, max=400.0)
-    friction: bpy.props.FloatProperty(name="摩擦", default=0.35, min=0.0, max=1.0)
+    static_friction: bpy.props.FloatProperty(
+        name="静摩擦", default=0.35, min=0.0, max=1.0,
+        description="静止接触时抵抗滑动的上限；超过它才开始按动摩擦滑动",
+    )
+    dynamic_friction: bpy.props.FloatProperty(
+        name="动摩擦", default=0.35, min=0.0, max=1.0,
+        description="已经滑动时的摩擦系数，通常低于静摩擦",
+    )
+    restitution: bpy.props.FloatProperty(
+        name="弹性回弹", default=0.0, min=0.0, max=1.0,
+        description="碰撞时返还的法向速度比例，零表示完全非弹性",
+    )
+    group_layers: bpy.props.IntProperty(
+        name="所属碰撞层", default=0b1, min=1, max=0xFFFF,
+        description="按位记录的碰撞层，与对方的碰撞掩码相与决定是否碰撞",
+    )
+    collision_layers: bpy.props.IntProperty(
+        name="可碰撞层", default=0xFFFF, min=0, max=0xFFFF,
+        description="按位记录的碰撞掩码，默认与所有层碰撞",
+    )
+    limit_linear: bpy.props.BoolProperty(
+        name="限制线性位移", default=False,
+        description="把挂点相对父锚点的位移限制在下方范围里",
+    )
+    linear_lower: bpy.props.FloatVectorProperty(
+        name="线性下限", size=3, default=(-0.05, -0.05, -0.05), unit="LENGTH",
+        description="骨骼局部三轴的最小位移",
+    )
+    linear_upper: bpy.props.FloatVectorProperty(
+        name="线性上限", size=3, default=(0.05, 0.05, 0.05), unit="LENGTH",
+        description="骨骼局部三轴的最大位移",
+    )
     gravity_scale: bpy.props.FloatProperty(
         name="重力倍率", default=1.0, min=0.0, max=4.0, description="该刚体所受重力相对于全局重力的倍率",
     )
@@ -58,13 +106,12 @@ class SSMT_BonePhysicsBody(bpy.types.PropertyGroup):
         name="允许深穿透", default=True,
         description="深穿区停止排斥；关闭后保持排斥并限幅修正穿入",
     )
-    sweep: bpy.props.BoolProperty(
-        name="快速移动时检查经过位置", default=False,
-        description="胶囊跨过刚体时，在移动路径上追加一次三层力场检查",
-    )
     pin_translation: bpy.props.BoolProperty(
         name="锁定挂点平移", default=False, description="让接到动画父骨的刚体分支保持挂点相连，保留物理旋转",
     )
+
+
+configure_batch_controls(SSMT_BonePhysicsBody)
 
 
 class SSMT_BonePhysicsLink(bpy.types.PropertyGroup):
@@ -105,9 +152,94 @@ class SSMT_UL_BonePhysicsBodies(bpy.types.UIList):
         columns = layout.split(factor=0.17)
         columns.label(text=" ")
         role = "碰撞" if item.kind == "COLLIDER" else "刚体"
-        shape = "方盒" if viewport.uses_box(item) else "胶囊"
+        shape = "凸形" if viewport.uses_compound(item) or viewport.edited_guide(item) else "方盒" if viewport.uses_box(item) else "胶囊"
         columns.label(text=f"{item.slot}    {role}{shape}",
                       icon="MESH_UVSPHERE" if item.kind == "COLLIDER" else "PHYSICS")
+
+
+class SSMT_BonePhysicsSelfEntry(bpy.types.PropertyGroup):
+    body_id: bpy.props.StringProperty(options={"HIDDEN"})
+
+
+def _dynamic_by_id(node):
+    return {item.body_id: item for item in node.physics_bodies if item.body_id and item.kind == "DYNAMIC"}
+
+
+def self_collision_slots(node):
+    targets = _dynamic_by_id(node)
+    return tuple(sorted({targets[row.body_id].slot for row in node.physics_self_colliders if row.body_id in targets}))
+
+
+class SSMT_UL_BonePhysicsSelf(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        body = _dynamic_by_id(data).get(item.body_id)
+        layout.label(text=f"骨骼 {body.slot} · 刚体" if body else "不再是刚体", icon="PHYSICS" if body else "ERROR")
+
+
+class SSMT_OT_BonePhysicsSelfEdit(bpy.types.Operator):
+    bl_idname = "ssmt4.bone_physics_self_edit"
+    bl_label = "编辑刚体自碰撞名单"
+    bl_options = {"INTERNAL", "UNDO"}
+
+    remove: bpy.props.BoolProperty(default=False)
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.remove:
+            return "移除名单中选中的刚体"
+        return "将 3D 视图中选中的本节点生成刚体加入自碰撞名单，可多选"
+
+    def execute(self, context):
+        node = getattr(context, "node", None)
+        if getattr(node, "bl_idname", "") != "SSMTNode_PostProcess_BoneMatrix":
+            return {"CANCELLED"}
+        entries = node.physics_self_colliders
+        if self.remove:
+            if not 0 <= node.physics_self_index < len(entries):
+                return {"CANCELLED"}
+            entries.remove(node.physics_self_index)
+            node.physics_self_index = min(node.physics_self_index, max(0, len(entries) - 1))
+            return {"FINISHED"}
+        selected = tuple(getattr(context, "selected_objects", ()) or ())
+        if not selected:
+            self.report({"INFO"}, "请先在 3D 视图选中本节点生成的刚体，可多选")
+            return {"CANCELLED"}
+        sources = bone_sources(node, context.scene)
+        guides = {body.viewport_object: body for body in node.physics_bodies if body.viewport_object}
+        registered = {entry.body_id for entry in entries}
+        pending = []
+        skipped = {}
+        for obj in selected:
+            body = guides.get(obj)
+            if body is None:
+                reason = "其他节点或骨架的物理体" if viewport.is_physics_guide(obj) else "非物理物体"
+            elif not viewport.guide_matches_source(obj, node, sources.get(body.slot)):
+                reason = "未绑定当前骨架的物理体"
+            elif body.kind != "DYNAMIC":
+                reason = "外部碰撞体（自碰撞只允许刚体）"
+            elif body.body_id and body.body_id in registered:
+                reason = "已在名单"
+            else:
+                pending.append(body)
+                if body.body_id:
+                    registered.add(body.body_id)
+                continue
+            skipped[reason] = skipped.get(reason, 0) + 1
+        details = "、".join(f"{reason} {count} 个" for reason, count in skipped.items())
+        if not pending:
+            self.report({"INFO"}, f"未添加：{details}")
+            return {"CANCELLED"}
+        if len(entries) + len(pending) > MAX_SELF_BODIES:
+            self.report({"WARNING"}, f"自碰撞名单最多 {MAX_SELF_BODIES} 个刚体，请减少选中数量")
+            return {"CANCELLED"}
+        for body in pending:
+            if not body.body_id:
+                body.body_id = uuid.uuid4().hex
+            entries.add().body_id = body.body_id
+        node.physics_self_index = len(entries) - 1
+        summary = f"已添加 {len(pending)} 个刚体"
+        self.report({"INFO"}, f"{summary}，跳过：{details}" if details else summary)
+        return {"FINISHED"}
 
 
 class SSMT_OT_BonePhysicsBodyEdit(bpy.types.Operator):
@@ -130,6 +262,11 @@ class SSMT_OT_BonePhysicsBodyEdit(bpy.types.Operator):
                 index = min(node.physics_index, len(node.physics_bodies) - 1)
                 body = node.physics_bodies[index]
                 slot = body.slot
+                if body.body_id:
+                    for i in reversed(range(len(node.physics_self_colliders))):
+                        if node.physics_self_colliders[i].body_id == body.body_id:
+                            node.physics_self_colliders.remove(i)
+                    node.physics_self_index = min(node.physics_self_index, max(0, len(node.physics_self_colliders) - 1))
                 viewport.remove_capsule(body)
                 node.physics_bodies.remove(index)
                 node.physics_index = max(0, index - 1)
@@ -143,13 +280,20 @@ class SSMT_OT_BonePhysicsBodyEdit(bpy.types.Operator):
             viewport.sync_capsules(node, context.scene)
             return {"FINISHED"}
         if self.action == "APPLY_SCALE":
-            selected = set(getattr(context, "selected_objects", ()))
-            capsules = [body for body in node.physics_bodies if body.viewport_object in selected]
-            if not capsules:
-                self.report({"WARNING"}, "先在物体模式选中需要应用缩放的胶囊")
+            capsules, from_view = selected_bodies(node, context, verify=True)
+            if not from_view or not capsules:
+                self.report({"WARNING"}, "先在物体模式选中要应用变换的碰撞体")
                 return {"CANCELLED"}
             for body in capsules:
-                viewport.apply_capsule_scale(body)
+                if body.viewport_object.mode != "OBJECT":
+                    self.report({"WARNING"}, "先退出网格编辑，再应用碰撞体变换")
+                    return {"CANCELLED"}
+                if viewport.scaled_guide_requires_convex(body) and not viewport.has_editable_guide(body):
+                    self.report({"WARNING"}, "旧线框的各轴缩放已生效，但不能烘入旧线框，请保留物体缩放")
+                    return {"CANCELLED"}
+            with viewport.edit_guide_batch(node, context.scene, capsules):
+                for body in capsules:
+                    viewport.apply_shape_transform(body)
             return {"FINISHED"}
         rigs = [entry.armature for entry in node.rigs if entry.armature] or [node.armature]
         active = getattr(context, "active_object", None)
@@ -201,7 +345,7 @@ class SSMT_OT_BonePhysicsPreview(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def draw_physics(node, layout):
+def draw_physics(node, layout, context=None):
     box = layout.box()
     box.label(text="实时骨骼物理", icon="PHYSICS")
     row = box.row(align=True)
@@ -215,42 +359,21 @@ def draw_physics(node, layout):
     row.operator(SSMT_OT_BonePhysicsBodyEdit.bl_idname, text="同步胶囊", icon="FILE_REFRESH").action = "SYNC"
     row = box.row(align=True)
     row.prop(node, "physics_edit_capsules")
-    row.operator(SSMT_OT_BonePhysicsBodyEdit.bl_idname, text="应用胶囊缩放").action = "APPLY_SCALE"
+    row.operator(SSMT_OT_BonePhysicsBodyEdit.bl_idname, text="应用碰撞体变换").action = "APPLY_SCALE"
     row = box.row()
     row.template_list(SSMT_UL_BonePhysicsBodies.__name__, "", node, "physics_bodies", node, "physics_index", rows=3)
     row.operator(SSMT_OT_BonePhysicsBodyEdit.bl_idname, text="", icon="REMOVE").action = "REMOVE"
-    body = node.physics_bodies[min(node.physics_index, len(node.physics_bodies) - 1)]
-    row = box.row(align=True)
-    row.prop(body, "slot")
-    row.prop(body, "kind")
-    box.prop(body, "shape")
-    if viewport.uses_box(body):
-        box.prop(body, "box_size")
-        box.prop(body, "box_corner")
-    else:
-        row = box.row(align=True)
-        row.prop(body, "radius")
-        row.prop(body, "length")
-    box.prop(body, "offset")
-    box.prop(body, "friction")
-    if body.kind == "DYNAMIC":
-        row = box.row(align=True)
-        row.prop(body, "mass")
-        row.prop(body, "damping")
-        box.prop(body, "air_drag")
-        row = box.row(align=True)
-        row.prop(body, "angle")
-        row.prop(body, "stiffness")
-        box.prop(body, "gravity_scale")
-        box.prop(body, "pin_translation")
-        row = box.row(align=True)
-        row.prop(body, "limit_twist")
-        if body.limit_twist:
-            row.prop(body, "twist_angle")
-        box.prop(body, "recovery_gap")
-        box.prop(body, "allow_deep_overlap")
-    else:
-        box.prop(body, "sweep")
+    draw_body_controls(node, box, context if context is not None else bpy.context)
+    self_box = box.box()
+    self_box.label(text="自碰撞（名单内刚体互撞）")
+    self_box.label(text="在 3D 视图选中刚体，然后点 ＋")
+    row = self_box.row()
+    row.template_list(SSMT_UL_BonePhysicsSelf.__name__, "", node, "physics_self_colliders",
+                      node, "physics_self_index", rows=2)
+    controls = row.column(align=True)
+    controls.operator(SSMT_OT_BonePhysicsSelfEdit.bl_idname, text="", icon="ADD").remove = False
+    controls.operator(SSMT_OT_BonePhysicsSelfEdit.bl_idname, text="", icon="REMOVE").remove = True
+
     links = box.box()
     links.label(text="软连接")
     row = links.row(align=True)
@@ -293,9 +416,10 @@ def draw_physics(node, layout):
     box.prop(node, "physics_reset_key")
     active = viewport.is_running(node)
     preparing = viewport.is_preparing(node)
-    label = "正在准备预览，点击取消" if preparing else "停止 Blender 实时预览" if active else "Blender 实时预览"
     box.operator(viewport.SSMT_OT_BonePhysicsViewportPreview.bl_idname,
-                 text=label, icon="TIME" if preparing else "PAUSE" if active else "PLAY")
+                 text=viewport.preview_button_label(node), icon="TIME" if preparing else "PAUSE" if active else "PLAY")
+    if error := viewport.preview_error(node):
+        box.label(text=error, icon="ERROR")
     box.operator(SSMT_OT_BonePhysicsPreview.bl_idname, icon="HIDE_OFF")
 
 
@@ -327,7 +451,7 @@ def bone_sources(node, scene):
     }
 
 
-def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved):
+def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved, *, preview_geometry=None):
     transforms = {}
     parents = {}
     worlds = {}
@@ -348,7 +472,7 @@ def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved):
     for item in node.physics_bodies:
         if item.slot in settings:
             raise ValueError(f"骨骼 {item.slot} 配置了多个胶囊")
-        if not viewport.uses_box(item) and item.length < 2 * item.radius:
+        if item.shape == "CAPSULE" and not viewport.edited_guide(item) and item.length < 2 * item.radius:
             raise ValueError(f"骨骼 {item.slot} 的胶囊总长需要大于或等于直径")
         settings[item.slot] = item
     actors = {}
@@ -369,7 +493,7 @@ def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved):
         axis = bind.to_3x3() @ Vector((0, 1, 0))
         scale = axis.length
         axis.normalize()
-        local_center = Vector(tuple(item.offset)) if item else Vector()
+        local_center = viewport.shape_offset(item) if item else Vector()
         local_center.y += bone.length / 2 if item else 0
         center = bind @ local_center
         side = (bind.to_3x3() @ Vector((1, 0, 0))).normalized()
@@ -378,7 +502,28 @@ def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved):
             side.x = -side.x
         radius, length = viewport.capsule_dimensions(item) if item else (0., 0.)
         collision_box = None
-        if item and viewport.uses_box(item):
+        compound = None
+        if item and (viewport.uses_compound(item) or viewport.edited_guide(item)
+                     or viewport.scaled_guide_requires_convex(item)):
+            if not math.isfinite(scale) or scale <= 1e-8:
+                raise ValueError(f"骨骼 {slot} 的绑定缩放无效，无法构建组合凸形")
+            if viewport.uses_compound(item):
+                bake = bake_source if preview_geometry is None else preview_geometry.source
+                compound = bake(item.compound_collection, mirror)
+                offset = bind.to_3x3() @ viewport.shape_offset(item)
+                if mirror:
+                    offset.x = -offset.x
+                center = Vector(compound.center) + offset
+            else:
+                seed = None
+                if not viewport.has_editable_guide(item):
+                    seed = viewport.analytic_guide_seed(item)
+                bake = bake_guide_shape if preview_geometry is None else preview_geometry.guide
+                compound = bake(item.viewport_object, bind, local_center, mirror, seed=seed)
+                center = Vector(compound.center)
+            # Compound vertices are baked in bind world units already.
+            radius, length = compound.radius / scale, 0.0
+        elif item and viewport.uses_box(item):
             dimensions, corner = viewport.box_dimensions(item)
             collision_box = RoundedBox(tuple(size * scale * .5 for size in dimensions),
                                        tuple(side), corner * scale)
@@ -403,13 +548,19 @@ def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved):
             tuple(center), tuple(axis), tuple(head),
             scale * radius, scale * max(0.0, length / 2 - radius),
             item.mass if item else 0, item.damping if item else 0, item.stiffness if item else 0,
-            item.friction if item else 0, item.angle if item else 0, item.gravity_scale if item else 1,
+            item.static_friction if item else 0, item.angle if item else 0,
+            item.gravity_scale if item else 1,
             pin_translation=pin_translation,
             air_drag=item.air_drag if item and item.kind == "DYNAMIC" else 0.0,
             twist_limit=item.twist_angle if item and item.kind == "DYNAMIC" and item.limit_twist else None,
             recovery_gap=item.recovery_gap if item and item.kind == "DYNAMIC" else 0.0,
-            sweep=bool(item and item.kind == "COLLIDER" and item.sweep),
-            box=collision_box,
+            dynamic_friction=item.dynamic_friction if item else None,
+            restitution=item.restitution if item else 0.0,
+            group_layers=item.group_layers if item else 1,
+            collision_layers=item.collision_layers if item else 0xFFFF,
+            linear_limit=(tuple(item.linear_lower), tuple(item.linear_upper))
+            if item and item.kind == "DYNAMIC" and item.limit_linear else None,
+            box=collision_box, compound=compound,
             allow_deep_overlap=item.allow_deep_overlap if item and item.kind == "DYNAMIC" else True,
         ))
     return BonePhysics(
@@ -422,9 +573,11 @@ def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved):
         joints_per_frame=node.physics_joints_per_frame,
         soft_links=tuple(SoftLink(row.first, row.second, row.stiffness, row.damping)
                          for row in node.physics_links),
+        self_collision_slots=self_collision_slots(node),
     )
 
 
-CLASSES = (SSMT_BonePhysicsBody, SSMT_BonePhysicsLink, SSMT_UL_BonePhysicsLinks, SSMT_OT_BonePhysicsLinkEdit,
+CLASSES = (SSMT_BonePhysicsBody, SSMT_BonePhysicsBatchSettings, SSMT_BonePhysicsLink, SSMT_UL_BonePhysicsLinks, SSMT_OT_BonePhysicsLinkEdit,
            SSMT_UL_BonePhysicsBodies, SSMT_OT_BonePhysicsBodyEdit,
+           SSMT_BonePhysicsSelfEntry, SSMT_UL_BonePhysicsSelf, SSMT_OT_BonePhysicsSelfEdit,
            SSMT_OT_BonePhysicsPreview, viewport.SSMT_OT_BonePhysicsViewportPreview)

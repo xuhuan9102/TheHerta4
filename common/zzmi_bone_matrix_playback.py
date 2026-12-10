@@ -1,7 +1,10 @@
 """Emit an IB-scoped ZZMI pose override and its baked frame data."""
 
+import hashlib
+import os
 import re
 import struct
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +26,9 @@ from .zzmi_bone_matrix_render_inputs import NATIVE_SLOT_COUNT_MARKER
 from .zzmi_bone_physics import PREVIEW_PIXEL_SHADER, PREVIEW_SHADER, SHADER as PHYSICS_SHADER, solver_shader_source
 
 _TAG = "SSMT bone matrix"
+# A cold compile of the shipped solver measures 32/48/91 seconds for the three
+# variants; anything past two minutes means the compiler stalled, not progress.
+_SHADER_WAIT_S = 120
 _BEGIN = rf"; {_TAG} begin"
 _END = rf"; {_TAG} end"
 _BLOCK = re.compile(rf"(?ms)^[ \t]*{_BEGIN}[^\n]*\n.*?^[ \t]*{_END}[^\n]*\n?")
@@ -320,6 +326,66 @@ def export_cb1_snapshot(ini_path: Path, cb1: CB1Snapshot):
     write_bytes_if_changed_atomic(str(ini_path), text.encode("utf-8"))
 
 
+def _compute_bytecode(blob):
+    if len(blob) < 32 or blob[:4] != b"DXBC" or struct.unpack_from("<I", blob, 24)[0] != len(blob):
+        return False
+    chunks = struct.unpack_from("<I", blob, 28)[0]
+    if chunks > (len(blob) - 32) // 4:
+        return False
+    for offset in struct.unpack_from(f"<{chunks}I", blob, 32):
+        if offset + 12 <= len(blob) and blob[offset:offset+4] in (b"SHEX", b"SHDR"):
+            token = struct.unpack_from("<I", blob, offset + 8)[0]
+            return (token >> 16) == 5 and (token & 0xff) == 0x50
+    return False
+
+
+def _compound_shader_assets(text, source, resources, physics):
+    from .zzmi_bone_physics_preview_dx11 import prepare_preview_shader
+
+    # ProjectBunny/3DMigoto compiles CustomShader synchronously if its
+    # adjacent profile+flags cache is cold. Keep the input isolated by
+    # content and make the flags match the preview's D3DCompile flags=0.
+    digest = hashlib.sha256(source).hexdigest()[:20]
+    shader = resources / f"zzmi_bone_physics_{digest}.hlsl"
+    cache = shader.with_suffix(".cs_5_0.0.bin")
+    try:
+        installed = (shader.read_bytes() == source
+                     and cache.stat().st_mtime_ns == shader.stat().st_mtime_ns
+                     and _compute_bytecode(cache.read_bytes()))
+    except FileNotFoundError:
+        installed = False
+    bytecode = None
+    if not installed:
+        work = prepare_preview_shader(physics)
+        # The export runs in its own short-lived worker, so a fire-and-forget
+        # compile would die with this process and every retry would start over.
+        try:
+            bytecode = work.result(timeout=_SHADER_WAIT_S)
+        except FutureTimeout as error:
+            raise ValueError(
+                f"骨骼物理着色器编译超过 {_SHADER_WAIT_S} 秒仍未完成，这已经不正常了（冷启动最慢的自碰撞变体约需 "
+                "90 秒）。请重启 Blender 后重新导出；暂不生成会让游戏卡在编译的配置"
+            ) from error
+        if not _compute_bytecode(bytecode):
+            raise ValueError("骨骼物理的 DX11 缓存不是有效的计算着色器，已停止导出")
+
+    pattern = rf"(?m)^(\[CustomShaderSSMTBonePhysics[0-9]+\]\n)cs = res/{re.escape(PHYSICS_SHADER)}(?=\n|$)"
+    text, count = re.subn(
+        pattern, lambda match: match[1] + f"cs = res/{shader.name}\nflags = optimization_level1", text,
+    )
+    if count == 0:
+        raise ValueError("找不到骨骼物理着色器的生成入口")
+    return text, shader, cache, bytecode
+
+
+def _sync_compound_cache(shader, cache, bytecode):
+    write_bytes_if_changed_atomic(str(cache), bytecode)
+    stamp = shader.stat().st_mtime_ns
+    os.utime(cache, ns=(stamp, stamp))
+    if cache.stat().st_mtime_ns != stamp:
+        raise ValueError("这个导出位置不能保留 DX11 着色器缓存的时间戳，已停止导出")
+
+
 def export_clip(
     ini_path: Path, play: str, frame: str, clip: BoneMatrixClip,
     *, play_on_load: bool = False, initial_frame: int | None = None, cb1=None, rig_layers=(), physics=None,
@@ -359,10 +425,18 @@ def export_clip(
     ]
     assets.extend(layers.assets if layers else (("SSMTBoneMatrixFrames.buf", clip.matrices),))
     assets.extend(fallback_assets)
+    compound_cache = None
     if physics:
         physics_assets = physics.assets()
         assets.extend(physics_assets)
-        assets.append((PHYSICS_SHADER, solver_shader_source((toolset / PHYSICS_SHADER).read_bytes(), physics_assets)))
+        source = solver_shader_source((toolset / PHYSICS_SHADER).read_bytes(), physics_assets)
+        if physics.requires_precompiled_cache:
+            text, shader, cache, bytecode = _compound_shader_assets(text, source, resources, physics)
+            assets.append((shader.name, source))
+            if bytecode is not None:
+                compound_cache = shader, cache, bytecode
+        else:
+            assets.append((PHYSICS_SHADER, source))
         assets.extend((name, (toolset / name).read_bytes()) for name in (PREVIEW_SHADER, PREVIEW_PIXEL_SHADER))
     if clip.pivot is not None and f"cs = res/{RENDER_SHADER}" in text:
         assets.extend((
@@ -375,4 +449,6 @@ def export_clip(
             assets.append((SUPPORT_FILE, support))
     for target, payload in assets:
         write_bytes_if_changed_atomic(str(resources / target), payload)
+    if compound_cache is not None:
+        _sync_compound_cache(*compound_cache)
     write_bytes_if_changed_atomic(str(ini_path), text.encode("utf-8"))

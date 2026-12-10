@@ -40,13 +40,18 @@ struct Body
     uint mode;
     float damping;
     float stiffness;
-    float friction;
+    float staticFriction;
+    float dynamicFriction;
+    float restitution;
     float airDrag;
     float gravityScale;
     float angleLimit;
     float twistLimit;
     float recoveryGap;
-    bool sweep;
+    float3 linearLower;
+    float3 linearUpper;
+    uint groupLayers;
+    uint collisionLayers;
     float3 boxHalf;
     float boxCorner;
     float3 boxSide;
@@ -54,12 +59,24 @@ struct Body
     float3 contactForce;
     bool blockDeepOverlap;
     float3 contactCorrection;
+#if SSMT_PHYSICS_COMPOUND
+    uint meshFirst, meshCount;
+    float meshScale;
+    float3 inertiaCross;
+#endif
 };
 
-#if SSMT_PHYSICS_BODIES > 32
+#if SSMT_PHYSICS_BODIES > 32 || SSMT_PHYSICS_COMPOUND
 // Dense rigs would exceed the DX11 per-thread temporary register limit.
 groupshared Body bodies[MaxBodies];
 #endif
+
+bool groups_allow(Body a, Body b)
+{
+    // A pair collides only when each body watches a layer the other one lives on.
+    return (a.collisionLayers & b.groupLayers) != 0u
+        && (b.collisionLayers & a.groupLayers) != 0u;
+}
 
 float3 rotate(float4 q, float3 v)
 {
@@ -142,6 +159,17 @@ float3 inverse_inertia(Body body, float3 load)
 {
     if (body.mode != 2)
         return 0.0;
+#if SSMT_PHYSICS_COMPOUND
+    if (body.meshCount > 0u)
+    {
+        float3 v = rotate(conjugate(body.rotation), load);
+        float3 crossTerms = body.inertiaCross;
+        return rotate(body.rotation, v * body.inverseInertia + float3(
+            crossTerms.x * v.y + crossTerms.y * v.z,
+            crossTerms.x * v.x + crossTerms.z * v.z,
+            crossTerms.y * v.x + crossTerms.z * v.y));
+    }
+#endif
     if (body.boxHalf.x > 0.0)
     {
         float3x3 axes = box_axes(body);
@@ -211,10 +239,18 @@ void apply_contact_impulse(inout Body a, inout Body b, float3 leverA, float3 lev
     float3 relative = a.velocity + cross(a.angular, leverA) - b.velocity - cross(b.angular, leverB);
     float reducedMass = rcp(a.inverseMass + b.inverseMass);
     float closingSpeed = min(0.0, dot(relative, normal));
-    float normalForce = min(strength * 2.0, strength - 14.0 * reducedMass * closingSpeed) * response;
+    // Restitution only answers the closing part of the contact, so resting stacks stay put.
+    float bounce = min(a.restitution, b.restitution);
+    float rebound = bounce * max(0.0, -closingSpeed) * reducedMass / stepTime;
+    float normalForce = (min(strength * 2.0, strength - 14.0 * reducedMass * closingSpeed) + rebound) * response;
     float3 tangent = relative - normal * dot(relative, normal);
     float tangentSpeed = length(tangent);
-    float tangentForce = min(sqrt(a.friction * b.friction) * normalForce, tangentSpeed * reducedMass / stepTime);
+    // Coulomb friction: hold still while the peak static force covers the tangent impulse,
+    // otherwise slide on the smaller dynamic force.
+    float required = tangentSpeed * reducedMass / stepTime;
+    float peak = sqrt(a.staticFriction * b.staticFriction) * normalForce;
+    float tangentForce = required <= peak ? required : sqrt(a.dynamicFriction * b.dynamicFriction) * normalForce;
+    tangentForce = min(tangentForce, required);
     float3 impulse = stepTime * (normalForce * normal - tangentForce * tangent / max(tangentSpeed, 1e-6));
     a.contactForce += impulse / stepTime;
     b.contactForce -= impulse / stepTime;
@@ -428,7 +464,283 @@ float apply_box_pair(inout Body a, inout Body b, float strength, float stepTime)
     return depth;
 }
 
-float apply_contact(inout Body a, inout Body b, float strength, float stepTime)
+
+#if SSMT_PHYSICS_COMPOUND
+// One convex hull per body: the record points at a single piece.
+bool valid_compound(uint first, uint count, uint floorRow, uint rows)
+{
+    // A body without a collision mesh keeps its primitive shape.
+    if (count == 0u)
+        return true;
+    if (count != 1u)
+        return false;
+    if (first < floorRow || first >= rows || rows - first < 2u)
+        return false;
+    float4 bound = JointOptions[first];
+    float4 spec = JointOptions[first + 1u];
+    if (!all(isfinite(bound)) || bound.w <= 0.0 || !all(isfinite(spec)) || spec.x < 4.0 || spec.x > 512.0)
+        return false;
+    uint edgeStart = first + 2u + (uint)spec.x;
+    if (spec.z < 0.0 || spec.z > 1530.0 || spec.w != (float)edgeStart)
+        return false;
+    return edgeStart + (uint)spec.z <= rows;
+}
+
+float shape_bound(Body body)
+{
+    if (body.meshCount > 0u)
+        return body.radius;
+    return body.boxHalf.x > 0.0 ? length(body.boxHalf) : body.radius + body.halfSegment;
+}
+
+float3 piece_center(Body body, uint piece)
+{
+    return body.position + (piece == 0u ? 0.0 :
+        rotate(body.rotation, JointOptions[piece].xyz * body.meshScale));
+}
+
+float piece_bound(Body body, uint piece)
+{
+    return piece == 0u ? shape_bound(body) : JointOptions[piece].w * body.meshScale;
+}
+
+float3 piece_support(Body body, uint piece, float3 direction, bool average)
+{
+    if (piece != 0u)
+    {
+        float3 local = rotate(conjugate(body.rotation), direction);
+        uint count = (uint)JointOptions[piece + 1u].x;
+        float3 best = JointOptions[piece + 2u].xyz;
+        float furthest = dot(best, local);
+        float3 sum = best;
+        uint ties = 1u;
+        [loop] for (uint i = 1u; i < count; ++i)
+        {
+            float3 candidate = JointOptions[piece + 2u + i].xyz;
+            float projection = dot(candidate, local);
+            if (projection > furthest + (average ? 1e-6 : 0.0))
+            {
+                best = candidate;
+                furthest = projection;
+                sum = candidate;
+                ties = 1u;
+            }
+            else if (average && abs(projection - furthest) <= 1e-6)
+            {
+                sum += candidate;
+                ++ties;
+            }
+        }
+        return body.position + rotate(body.rotation, (average ? sum / ties : best) * body.meshScale);
+    }
+    if (body.boxHalf.x > 0.0)
+    {
+        float3x3 axes = box_axes(body);
+        float3 projection = mul(axes, direction);
+        float3 signs = average ? sign(projection) : 2.0 * step(0.0, projection) - 1.0;
+        return body.position + mul(signs * (body.boxHalf - body.boxCorner), axes)
+            + direction * body.boxCorner;
+    }
+    float3 axis = axis_of(body);
+    float projection = dot(axis, direction);
+    float side = average ? sign(projection) : (projection < 0.0 ? -1.0 : 1.0);
+    return body.position + axis * (body.halfSegment * side) + direction * body.radius;
+}
+
+float3 minkowski_support(Body a, uint i, Body b, uint j, float3 direction)
+{
+    return piece_support(a, i, direction, false) - piece_support(b, j, -direction, false);
+}
+
+float3 perpendicular(float3 axis)
+{
+    return cross(axis, abs(axis.x) > abs(axis.y) ? float3(0, 1, 0) : float3(1, 0, 0));
+}
+
+void gjk_line(float3 a, float3 b, inout uint count, out float3 direction)
+{
+    float3 edge = b - a;
+    float3 toward = -a;
+    if (dot(edge, toward) > 0.0)
+    {
+        count = 2u;
+        direction = cross(cross(edge, toward), edge);
+        if (dot(direction, direction) < 1e-20)
+            direction = perpendicular(edge);
+    }
+    else
+    {
+        count = 1u;
+        direction = toward;
+    }
+}
+
+void gjk_triangle(float3 a, inout float3 b, inout float3 c, inout uint count, out float3 direction)
+{
+    float3 ab = b - a, ac = c - a, ao = -a;
+    float3 normal = cross(ab, ac);
+    if (dot(cross(normal, ac), ao) > 0.0)
+    {
+        if (dot(ac, ao) > 0.0)
+            b = c;
+        gjk_line(a, b, count, direction);
+    }
+    else if (dot(cross(ab, normal), ao) > 0.0)
+        gjk_line(a, b, count, direction);
+    else
+    {
+        count = 3u;
+        direction = normal;
+        if (dot(normal, ao) < 0.0)
+        {
+            float3 temp = b;
+            b = c;
+            c = temp;
+            direction = -normal;
+        }
+    }
+}
+
+float3 outer_face(float3 a, float3 b, float3 c, float3 opposite)
+{
+    float3 n = cross(b - a, c - a);
+    return dot(n, opposite - a) > 0.0 ? -n : n;
+}
+
+bool gjk_intersects(Body first, uint i, Body second, uint j, float3 initial, out float4x3 tetra)
+{
+    float3 direction = dot(initial, initial) < 1e-12 ? float3(1, 0, 0) : normalize(initial);
+    float3 a = minkowski_support(first, i, second, j, direction), b = 0.0, c = 0.0, d = 0.0;
+    uint count = 1u;
+    direction = -a;
+    tetra = 0.0;
+    [loop] for (uint iteration = 0u; iteration < 24u; ++iteration)
+    {
+        float square = dot(direction, direction);
+        if (square < 1e-24)
+            return false;
+        direction *= rsqrt(square);
+        float3 p = minkowski_support(first, i, second, j, direction);
+        if (dot(p, direction) <= 1e-6)
+            return false;
+        if (distance(p, a) < 1e-7 || (count > 1u && distance(p, b) < 1e-7)
+            || (count > 2u && distance(p, c) < 1e-7))
+            return false;
+        d = c;
+        c = b;
+        b = a;
+        a = p;
+        if (count == 1u)
+            gjk_line(a, b, count, direction);
+        else if (count == 2u)
+            gjk_triangle(a, b, c, count, direction);
+        else
+        {
+            float3 faceABC = outer_face(a, b, c, d);
+            float3 faceACD = outer_face(a, c, d, b);
+            float3 faceADB = outer_face(a, d, b, c);
+            if (dot(faceABC, -a) > 1e-11)
+                gjk_triangle(a, b, c, count, direction);
+            else if (dot(faceACD, -a) > 1e-11)
+            {
+                b = c;
+                c = d;
+                gjk_triangle(a, b, c, count, direction);
+            }
+            else if (dot(faceADB, -a) > 1e-11)
+            {
+                c = b;
+                b = d;
+                gjk_triangle(a, b, c, count, direction);
+            }
+            else
+            {
+                if (abs(dot(faceABC, d - a)) < 1e-12)
+                    return false;
+                tetra = float4x3(a, b, c, d);
+                return true;
+            }
+        }
+    }
+    return false;  // A bounded no-contact fallback is safer than an unstable impulse.
+}
+
+void contact_direction(Body a, uint i, Body b, uint j, float3 delta, float3 direction,
+                       inout float distanceOut, inout float3 normal, inout float3 midpoint)
+{
+    float square = dot(direction, direction);
+    if (square < 1e-16)
+        return;
+    direction *= rsqrt(square);
+    if (dot(direction, delta) < 0.0)
+        direction = -direction;
+    float3 first = piece_support(a, i, -direction, true);
+    float3 second = piece_support(b, j, direction, true);
+    float depth = dot(second - first, direction);
+    if (depth > 0.0 && depth < distanceOut)
+    {
+        distanceOut = depth;
+        normal = direction;
+        midpoint = 0.5 * (first + second);
+    }
+}
+
+float apply_compound_contact(inout Body a, inout Body b, float strength, float stepTime)
+{
+    float limit = shape_bound(a) + shape_bound(b);
+    float3 offset = a.position - b.position;
+    if (dot(offset, offset) >= limit * limit)
+        return 0.0;
+
+    // Each body carries exactly one convex hull, so the pair needs one GJK query.
+    uint i = a.meshFirst, j = b.meshFirst;
+    float ra = piece_bound(a, i), rb = piece_bound(b, j);
+    float3 delta = piece_center(a, i) - piece_center(b, j);
+    float4x3 simplex;
+    if (dot(delta, delta) >= (ra + rb) * (ra + rb) || !gjk_intersects(a, i, b, j, delta, simplex))
+        return 0.0;
+
+    float distanceOut = 1e10;
+    float3 normal = 0.0, midpoint = 0.0;
+    // GJK determines contact on the real hull. Use a bounded, sampled contact
+    // normal, not an unbounded manifold solver. Collect every probe direction
+    // first so the hull sample has a single call site.
+    float3 probes[11];
+    probes[0] = delta;
+    [loop] for (uint face = 0u; face < 4u; ++face)
+    {
+        float3 x = simplex[(face + 1u) & 3u];
+        float3 y = simplex[(face + 2u) & 3u];
+        float3 z = simplex[(face + 3u) & 3u];
+        probes[face + 1u] = cross(y - x, z - x);
+    }
+    [loop] for (uint axes = 0u; axes < 3u; ++axes)
+    {
+        float3 unit = axes == 0u ? float3(1, 0, 0) : axes == 1u ? float3(0, 1, 0) : float3(0, 0, 1);
+        probes[5u + axes] = rotate(a.rotation, unit);
+        probes[8u + axes] = rotate(b.rotation, unit);
+    }
+    [loop] for (uint sample = 0u; sample < 11u; ++sample)
+        contact_direction(a, i, b, j, delta, probes[sample], distanceOut, normal, midpoint);
+    float radius = max(0.001, a.mode == 2u && b.mode == 2u ? min(ra, rb) : a.mode == 2u ? rb : ra);
+    float bestDepth = distanceOut < 1e9 && all(isfinite(normal)) ? distanceOut / radius : 0.0;
+    float bestRadius = radius;
+    float3 bestNormal = normal, bestPoint = midpoint;
+    if (bestDepth <= 0.0 || strength <= 0.0)
+        return bestDepth;
+    if (bestDepth >= 0.5 && !a.blockDeepOverlap && !b.blockDeepOverlap)
+    {
+        a.contact = -1.0;
+        b.contact = -1.0;
+        return bestDepth;
+    }
+    apply_contact_impulse(a, b, bestPoint - a.position, bestPoint - b.position,
+                          bestNormal, bestDepth, bestRadius, strength, stepTime);
+    return bestDepth;
+}
+#endif
+
+float apply_primitive_contact(inout Body a, inout Body b, float strength, float stepTime)
 {
     if (a.boxHalf.x > 0.0 && b.boxHalf.x > 0.0)
         return apply_box_pair(a, b, strength, stepTime);
@@ -439,61 +751,41 @@ float apply_contact(inout Body a, inout Body b, float strength, float stepTime)
     return apply_capsule_contact(a, b, strength, stepTime);
 }
 
-Body swept_pose(Body collider, float3 previous, float4 previousRotation, float3 turn, float fraction)
+float apply_contact(inout Body a, inout Body b, float strength, float stepTime)
 {
-    collider.position = lerp(previous, collider.position, fraction);
-    collider.rotation = advance_rotation(previousRotation, fraction * turn);
-    return collider;
+    if (!groups_allow(a, b))
+        return 0.0;
+#if SSMT_PHYSICS_COMPOUND
+    if (a.meshCount > 0u || b.meshCount > 0u)
+        return apply_compound_contact(a, b, strength, stepTime);
+#endif
+    return apply_primitive_contact(a, b, strength, stepTime);
 }
 
-void sample_swept_contact(inout Body collider, inout Body dynamic, float3 previous, float4 previousRotation,
-                          float endDepth, float strength, float stepTime)
-{
-    float3 travel = collider.position - previous;
-    float3 turn = rotation_error(collider.rotation, previousRotation);
-    float reach = collider.boxHalf.x > 0.0 ? length(collider.boxHalf) : collider.radius + collider.halfSegment;
-    if (length(travel) + length(turn) * reach < 0.2 * collider.radius)
-        return;
 
-    float fraction = 0.0;
-    if (endDepth >= 0.5)
-    {
-        // A fast thigh can cross the force band between two substeps. Apply the
-        // ordinary soft force at entry and leave sustained deep overlap alone.
-        Body start = swept_pose(collider, previous, previousRotation, turn, 0.0);
-        float depth = apply_contact(start, dynamic, 0.0, stepTime);
-        if (depth >= 0.5)
-            return;
-        if (depth < 0.25)
-        {
-            float low = 0.0, high = 1.0;
-            [loop] for (uint i = 0; i < 5u; ++i)
-            {
-                fraction = 0.5 * (low + high);
-                Body probe = swept_pose(collider, previous, previousRotation, turn, fraction);
-                if (apply_contact(probe, dynamic, 0.0, stepTime) < 0.25)
-                    low = fraction;
-                else
-                    high = fraction;
-            }
-            fraction = 0.5 * (low + high);
-        }
-    }
-    else
-    {
-        float distance2 = dot(travel, travel);
-        fraction = distance2 > 1e-8 ? dot(dynamic.position - previous, travel) / distance2 : 0.5;
-        if (fraction <= 0.0 || fraction >= 1.0)
-            return;
-    }
-    Body sample = swept_pose(collider, previous, previousRotation, turn, fraction);
-    if (apply_contact(sample, dynamic, strength, stepTime) > 0.0)
-    {
-        if (endDepth == 0.0)
-            collider.contact = sample.contact;
-        collider.contactForce = sample.contactForce;
-    }
+#if SSMT_PHYSICS_SELF_COLLISION
+bool read_self_pair(float4 record, uint bodyCount, out uint a, out uint b)
+{
+    a = (uint)record.x;
+    b = (uint)record.y;
+    return all(isfinite(record)) && record.x >= 0.0 && record.y >= 0.0
+        && record.x == (float)a && record.y == (float)b && a < b && b < bodyCount;
 }
+
+bool self_can_contact(Body a, Body b)
+{
+    if (a.mode != 2u || b.mode != 2u || a.radius <= 0.0 || b.radius <= 0.0)
+        return false;
+#if SSMT_PHYSICS_COMPOUND
+    float reach = shape_bound(a) + shape_bound(b);
+#else
+    float reach = (a.boxHalf.x > 0.0 ? length(a.boxHalf) : a.radius + a.halfSegment)
+        + (b.boxHalf.x > 0.0 ? length(b.boxHalf) : b.radius + b.halfSegment);
+#endif
+    float3 delta = a.position - b.position;
+    return dot(delta, delta) < reach * reach;
+}
+#endif
 
 bool pins_translation(float settings)
 {
@@ -576,6 +868,22 @@ void limit_joint_rotation(inout Body child, Body parent)
     child.rotation = normalize(multiply(swing, advance_rotation(goal, axis * limited)));
 }
 
+void limit_joint_translation(inout Body child, Body parent)
+{
+    // A zero range on every axis means the joint is free to slide.
+    if (all(abs(child.linearLower) < 1e-9) && all(abs(child.linearUpper) < 1e-9))
+        return;
+    float3 localChild = rotate(conjugate(child.targetRotation), child.head - child.target);
+    float3 localParent = rotate(conjugate(parent.targetRotation), child.head - parent.target);
+    float3 gap = child.position + rotate(child.rotation, localChild)
+        - parent.position - rotate(parent.rotation, localParent);
+    float3 local = rotate(conjugate(parent.rotation), gap);
+    float3 limited = clamp(local, child.linearLower, child.linearUpper);
+    if (all(abs(limited - local) < 1e-6))
+        return;
+    child.position += rotate(parent.rotation, limited - local);
+}
+
 void solve_soft_link(inout Body first, inout Body second, float rest, float stiffness, float interval,
                      float sizeScale, inout float lambda)
 {
@@ -643,17 +951,46 @@ void main()
         AirDrag.GetDimensions(airRows);
     bool hasAirProfile = airRows == count;
     uint jointRows = 0, linkCount = 0, jointStride = 1u, linkStart = 0u;
+#if SSMT_PHYSICS_SELF_COLLISION
+    uint selfStart = 0u, selfPairs = 0u;
+#endif
+#if SSMT_PHYSICS_COMPOUND
+    uint compoundTable = 0u;
+#endif
     if (readJoints)
     {
         JointOptions.GetDimensions(jointRows);
         float4 layout = jointRows > 0u ? JointOptions[0] : 0.0;
-        jointStride = layout.z == 3.0 ? 3u : 1u;
-        linkStart = 1u + count * jointStride;
+        jointStride = layout.z == 6.0 ? 6u : 4u;
+        linkStart = 2u + count * jointStride;
         if (jointRows < linkStart || layout.x != count)
             readJoints = false;
         else
+        {
             linkCount = min(min((uint)layout.y, MaxSoftLinks), (jointRows - linkStart) / 2u);
+#if SSMT_PHYSICS_COMPOUND
+            uint table = (uint)layout.w;
+            if (table >= linkStart + linkCount * 2u && table + count * 3u <= jointRows)
+                compoundTable = table;
+#endif
+        }
     }
+#if SSMT_PHYSICS_COMPOUND
+    if (compoundTable == 0u)
+        return;
+#endif
+#if SSMT_PHYSICS_SELF_COLLISION
+    if (readJoints && jointRows > 1u)
+    {
+        float4 end = JointOptions[jointRows - 1u];
+        if (all(isfinite(end)) && end.x == 27161.0 && end.w == 37161.0 && end.z >= 1.0 && end.z <= 120.0
+            && end.y >= (float)(linkStart + 2u * linkCount) && end.y + end.z == (float)(jointRows - 1u))
+        {
+            selfStart = (uint)end.y;
+            selfPairs = (uint)end.z;
+        }
+    }
+#endif
     float4x4 world = transpose(float4x4(ObjectCB[0], ObjectCB[1], ObjectCB[2], ObjectCB[3]));
     if (!all(isfinite(world[3])) || any(abs(world[3] - float4(0,0,0,1)) > 1e-4))
         return;
@@ -672,7 +1009,7 @@ void main()
     bool advance = canAdvance && (reset || stamp.y != control.y + 1.0);
     bool rebase = advance && !reset && (control.x < stamp.x
         || control.x - stamp.x > 0.15 || length(State[1].xyz - origin) > 1.25);
-#if SSMT_PHYSICS_BODIES <= 32
+#if SSMT_PHYSICS_BODIES <= 32 && !SSMT_PHYSICS_COMPOUND
     Body bodies[MaxBodies];
 #endif
     uint colliderIndices[MaxBodies], dynamicIndices[MaxBodies];
@@ -723,28 +1060,66 @@ void main()
         body.radius = Capsules[p+1u].w * sizeScale;
         body.halfSegment = Capsules[p+2u].w * sizeScale;
         body.angleLimit = Capsules[p+3u].w;
-        uint jointRow = 1u + i * jointStride;
+        uint jointRow = 2u + i * jointStride;
         float4 joint = readJoints ? JointOptions[jointRow] : float4(-1, 0, 0, 0);
         body.twistLimit = joint.x;
         body.recoveryGap = joint.y * sizeScale;
-        body.sweep = joint.z > 0.0 && body.mode == 1;
-        body.blockDeepOverlap = joint.w > 0.0 && body.mode == 2;
-        if (readJoints && jointStride == 3u && body.mode != 0)
-        {
-            float4 box = JointOptions[jointRow + 1u];
-            body.boxHalf = box.xyz * sizeScale;
-            body.boxCorner = box.w * sizeScale;
-            body.boxSide = JointOptions[jointRow + 2u].xyz;
-        }
+        body.blockDeepOverlap = joint.z > 0.0 && body.mode == 2;
+        body.groupLayers = readJoints ? (uint)clamp(joint.w, 0.0, 65535.0) : 1u;
+        body.collisionLayers = 0xFFFFu;
         body.damping = Capsules[p+4u].x;
         body.stiffness = Capsules[p+4u].y;
-        body.friction = Capsules[p+4u].z;
+        // Without a joint row the two friction coefficients collapse onto the packed one.
+        body.staticFriction = Capsules[p+4u].z;
+        body.dynamicFriction = Capsules[p+4u].z;
+        body.restitution = 0.0;
+        if (readJoints)
+        {
+            float4 surface = JointOptions[jointRow + 1u];
+            body.staticFriction = surface.x;
+            body.dynamicFriction = surface.y;
+            body.restitution = clamp(surface.z, 0.0, 1.0);
+            body.collisionLayers = (uint)clamp(surface.w, 0.0, 65535.0);
+            float4 lower = JointOptions[jointRow + 2u];
+            float4 upper = JointOptions[jointRow + 3u];
+            body.linearLower = lower.xyz * sizeScale;
+            body.linearUpper = upper.xyz * sizeScale;
+        }
+        if (readJoints && jointStride == 6u && body.mode != 0)
+        {
+            float4 box = JointOptions[jointRow + 4u];
+            body.boxHalf = box.xyz * sizeScale;
+            body.boxCorner = box.w * sizeScale;
+            body.boxSide = JointOptions[jointRow + 5u].xyz;
+        }
         body.airDrag = hasAirProfile ? AirDrag[i] : 0.0;
         float settings = abs(Capsules[p+4u].w);
         body.gravityScale = settings >= 2.0 ? settings - 2.0 : 1.0;
+#if SSMT_PHYSICS_COMPOUND
+        uint meshRecord = compoundTable + i * 3u;
+        if (compoundTable > 0u && body.mode != 0u)
+        {
+            float4 compound = JointOptions[meshRecord];
+            if (!all(isfinite(compound)) || compound.x < 0.0 || compound.y < 0.0 || compound.y > 8.0
+                || !valid_compound((uint)compound.x, (uint)compound.y, compoundTable + count * 3u, jointRows))
+                return;
+            body.meshFirst = (uint)compound.x;
+            body.meshCount = (uint)compound.y;
+            body.meshScale = sizeScale;
+        }
+#endif
         if (body.mode == 2)
         {
             body.inverseMass = rcp(spec.w);
+#if SSMT_PHYSICS_COMPOUND
+            if (body.meshCount > 0u)
+            {
+                float factor = rcp(spec.w * sizeScale * sizeScale);
+                body.inverseInertia = JointOptions[meshRecord + 1u].xyz * factor;
+                body.inertiaCross = JointOptions[meshRecord + 2u].xyz * factor;
+            }
+            else
+#endif
             if (body.boxHalf.x > 0.0)
             {
                 float3 squared = body.boxHalf * body.boxHalf;
@@ -919,6 +1294,36 @@ void main()
                 }
                 bodies[i] = body;
             }
+#if SSMT_PHYSICS_SELF_COLLISION
+            // One extra group consumes only the explicit unordered body pairs.
+            // Both normal/simulated contacts share the same one-thread solver.
+            [loop] for (uint owner = 0; owner < count + (selfPairs > 0u ? 1u : 0u); ++owner)
+            {
+                const bool selfPass = owner == count;
+                const uint safeOwner = min(owner, count - 1u);
+                if (strength <= 0.0 || (!selfPass && bodies[safeOwner].radius <= 0.0))
+                    continue;
+                bool dynamic = !selfPass && bodies[safeOwner].mode == 2;
+                uint partners = selfPass ? selfPairs : dynamic ? colliderCount : dynamicCount;
+                [loop] for (uint partner = 0u; partner < partners; ++partner)
+                {
+                    uint a = owner;
+                    uint b;
+                    if (selfPass)
+                    {
+                        if (!read_self_pair(JointOptions[selfStart + partner], count, a, b))
+                            continue;
+                    }
+                    else
+                    {
+                        b = dynamic ? colliderIndices[partner] : dynamicIndices[partner];
+                        if (b <= a)
+                            continue;
+                    }
+                    Body first = bodies[a], second = bodies[b];
+                    if (selfPass && !self_can_contact(first, second))
+                        continue;
+#else
             [loop] for (uint a = 0; a < count; ++a)
             {
                 if (strength <= 0.0 || bodies[a].radius <= 0.0)
@@ -931,14 +1336,8 @@ void main()
                     if (b <= a)
                         continue;
                     Body first = bodies[a], second = bodies[b];
+#endif
                     float depth = apply_contact(first, second, strength, stepTime);
-                    if (depth == 0.0 || (depth >= 0.5 && !first.blockDeepOverlap && !second.blockDeepOverlap))
-                    {
-                        if (first.sweep)
-                            sample_swept_contact(first, second, stepP[a], stepQ[a], depth, strength, stepTime);
-                        else if (second.sweep)
-                            sample_swept_contact(second, first, stepP[b], stepQ[b], depth, strength, stepTime);
-                    }
                     bodies[a] = first;
                     bodies[b] = second;
                 }
@@ -982,6 +1381,7 @@ void main()
                         continue;
                     Body parent = bodies[body.parent];
                     limit_joint_rotation(body, parent);
+                    limit_joint_translation(body, parent);
                     float3 predicted = stepP[i];
                     if (solve_joint(body, parent, predicted, sizeScale))
                         ++recoveries;
@@ -1009,6 +1409,8 @@ void main()
                     Body body = bodies[actorIndex];
                     if (passes > 0u && body.parent >= 0 && body.twistLimit >= 0.0)
                         limit_joint_rotation(body, bodies[body.parent]);
+                    if (body.parent >= 0)
+                        limit_joint_translation(body, bodies[body.parent]);
                     if (solveAtFrameEnd)
                     {
                         // Apply the correction over the full interval since the previous joint solve.
@@ -1143,3 +1545,4 @@ void main()
         write_skin(slot, after);
     }
 }
+    uint groupStart = 0u;
