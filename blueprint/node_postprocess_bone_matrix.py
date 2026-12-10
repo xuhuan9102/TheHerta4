@@ -34,6 +34,7 @@ from .node_bone_physics import (
     SSMT_BonePhysicsBatchSettings, build_bone_physics, draw_physics, physics_controls,
 )
 from . import node_bone_physics_viewport as physics_viewport
+from . import node_bone_physics_prune as physics_prune
 from .node_postprocess_base import SSMTNode_PostProcess_Base
 from .node_postprocess_comment_cleanup import SSMTNode_PostProcess_CommentCleanup
 
@@ -222,10 +223,14 @@ def bake_pose_frames(
 class SSMT_BoneMatrixParentLink(bpy.types.PropertyGroup):
     child_slot: bpy.props.IntProperty(name="子骨编号", min=0, max=65535)
     parent_slot: bpy.props.IntProperty(name="父骨编号", min=0, max=65535)
+    # Consecutive polls in which either slot matched no bone.
+    slots_miss: bpy.props.IntProperty(options={"HIDDEN"})
 
 
 class SSMT_BoneMatrixRig(bpy.types.PropertyGroup):
     armature: bpy.props.PointerProperty(name="骨架", type=bpy.types.Object, poll=_armatures_only)
+    # Consecutive polls in which the armature was empty.
+    armature_miss: bpy.props.IntProperty(options={"HIDDEN"})
     attachment_slot: bpy.props.IntProperty(
         name="默认挂接骨", description="链的根跟随此全局顶点组的骨骼，-1 沿用原骨骼链",
         default=-1, min=-1, max=65535,
@@ -820,9 +825,11 @@ def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     physics_viewport.register()
+    physics_prune.register()
 
 
 def unregister():
+    physics_prune.unregister()
     physics_viewport.unregister()
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)

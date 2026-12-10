@@ -23,6 +23,11 @@ class SSMT_BonePhysicsBody(bpy.types.PropertyGroup):
     # Set once a guide object was attached, so a later ``None`` means the user
     # deleted it rather than that the guide was never built yet.
     guide_attached: bpy.props.BoolProperty(options={"HIDDEN"})
+    # ``slot_seen`` remembers the last number this row resolved against, so
+    # typing a new one restarts ``slot_miss`` instead of counting toward removal.
+    slot_seen: bpy.props.IntProperty(default=-1, options={"HIDDEN"})
+    # Consecutive polls in which no bone matched ``slot``.
+    slot_miss: bpy.props.IntProperty(options={"HIDDEN"})
     body_id: bpy.props.StringProperty(options={"HIDDEN"})
     saved_capsule_mesh: bpy.props.PointerProperty(type=bpy.types.Mesh, options={"HIDDEN"})
     saved_box_mesh: bpy.props.PointerProperty(type=bpy.types.Mesh, options={"HIDDEN"})
@@ -119,6 +124,8 @@ class SSMT_BonePhysicsLink(bpy.types.PropertyGroup):
     second: bpy.props.IntProperty(name="骨骼 B", min=0, max=65535)
     stiffness: bpy.props.FloatProperty(name="刚度", default=140.0, min=0.001, max=10000.0)
     damping: bpy.props.FloatProperty(name="阻尼", default=7.0, min=0.0, max=80.0)
+    # Set once both slots resolved, so a later miss means a bone was deleted.
+    slots_miss: bpy.props.IntProperty(options={"HIDDEN"})
 
 
 class SSMT_UL_BonePhysicsLinks(bpy.types.UIList):
@@ -250,6 +257,7 @@ class SSMT_OT_BonePhysicsBodyEdit(bpy.types.Operator):
     action: bpy.props.EnumProperty(items=(
         ("DYNAMIC", "添加刚体胶囊", ""), ("COLLIDER", "添加碰撞胶囊", ""), ("REMOVE", "删除胶囊", ""),
         ("SYNC", "同步视图胶囊", ""),
+        ("PRUNE", "清理失效引用", ""),
         ("APPLY_SCALE", "应用胶囊缩放", ""),
     ))
 
@@ -278,6 +286,23 @@ class SSMT_OT_BonePhysicsBodyEdit(bpy.types.Operator):
             return {"FINISHED"}
         if self.action == "SYNC":
             viewport.sync_capsules(node, context.scene)
+            return {"FINISHED"}
+        if self.action == "PRUNE":
+            from . import node_bone_physics_prune as physics_prune
+
+            before = (len(node.physics_bodies), len(node.physics_links),
+                      len(node.physics_self_colliders), len(node.parent_links))
+            physics_prune.prune_node(node, threshold=0)
+            removed = [
+                was - now for was, now in zip(before, (
+                    len(node.physics_bodies), len(node.physics_links),
+                    len(node.physics_self_colliders), len(node.parent_links),
+                ))
+            ]
+            if any(removed):
+                self.report({"INFO"}, "已移除 {} 个胶囊、{} 条软连接、{} 条自碰撞、{} 条父骨关联".format(*removed))
+            else:
+                self.report({"INFO"}, "没有失效的骨骼引用")
             return {"FINISHED"}
         if self.action == "APPLY_SCALE":
             capsules, from_view = selected_bodies(node, context, verify=True)
