@@ -40,7 +40,8 @@ void main(uint3 thread : SV_DispatchThreadID)
 {
     // State-independent fixture: verify every new configuration reaches the GPU.
     Palette[15] = Bodies[1].x;
-    Palette[16] = JointOptions[0].x;
+    uint jointStride = (uint)JointOptions[0].z;
+    Palette[16] = JointOptions[2u + jointStride].x;
 }
 """
 def shader_source(assets):
@@ -144,14 +145,15 @@ try:
         assert abs(updated_value[15] - initial_value[15] - .03125) < 1e-6
     assert all(np.isfinite(updated_value))
     if not full:
-        assert initial_value[16] == 0.0
-        # Source remains identical, but the separate data buffers carry joints.
+        assert initial_value[16] == -1.0
+        # The shader stays the same while the dynamic body's joint data changes.
+        node.physics_bodies[1].twist_angle = .25
         node.physics_bodies[1].limit_twist = True
         active_tick()
-        assert solve_value()[16] > 0.0
+        assert solve_value()[16] == .25
         node.physics_bodies[1].limit_twist = False
         active_tick()
-        assert solve_value()[16] == 0.0
+        assert solve_value()[16] == -1.0
 
     # On unmodified frames the real preview stays attached. Output can vary
     # as physics progresses, but no new driver or Prepare phase is warranted.
