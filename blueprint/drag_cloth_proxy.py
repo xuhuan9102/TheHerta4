@@ -30,8 +30,15 @@ def bake_limb_track(positions, normals, faces, body_faces, weights, bones, path,
     if motion == "compress" and distance >= .97 * (hi - lo):
         raise ValueError("代理穿脱箭头超过衣物的可压缩行程，可改用沿肢体整体滑移")
     lower = lo if motion == "compress" else lo - distance
+    # Below the guide the torso contour splits into separate limbs, so allow the
+    # section to merge every piece inside the garment's own footprint.
+    span = (
+        float(np.max(np.linalg.norm(vertices[:, :2] - np.median(vertices[:, :2], axis=0), axis=1)))
+        if motion == "track" else None
+    )
     sections = BodySections(
         body, vertices, lower - .001, hi + .001, 64,
+        span,
         extend_lower=motion == "track", fit_ends=motion == "compress",
     )
     clearance = float(np.clip(np.median(sections.gap(vertices)), .002, .012))

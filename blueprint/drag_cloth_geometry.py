@@ -936,6 +936,9 @@ def _assign_manual_paths(points, faces, components, owned_rows, manual_paths):
         for index, component in enumerate(components):
             if not np.any(selected[owned_rows[index]]):
                 continue
+            if not len(rims[index]):
+                # 没有边界环的封闭块（扣具、牌、珠）抓不住穿脱箭头。
+                continue
             offsets = points[rims[index] or component] - path[0]
             distance = float(np.linalg.norm(offsets, axis=1).min())
             distances[index] = distance
@@ -1074,6 +1077,7 @@ def bake_garments(
                     choices, key=lambda other: float(n[face] @ n[other])
                 )
     result = []
+    closed_islands = 0
     components = [component for component in _components(faces, len(points)) if len(component) >= 3]
     rows_by_component = [rows[np.isin(weld, component)] for component in components]
     assigned = _assign_manual_paths(points, faces, components, rows_by_component, manual_paths)
@@ -1104,7 +1108,14 @@ def bake_garments(
         )
         _, openings = _boundary_loops(f)
         if not openings:
-            raise ValueError("上下拖拽：未识别到衣物开口，请保留衣物边界")
+            # 封闭的小饰件（扣具、牌、珠）没有可以抓取的开口边界，本来就不参与
+            # 穿脱抓取：它们靠物理代理的 track 行一起运动，不该让整件衣物烘焙失败。
+            closed_islands += 1
+            print(
+                f"[DragCloth][WARNING] 跳过无开口的封闭连通块（{len(component)} 顶点，"
+                f"{len(f)} 三角面），交由物理代理带动"
+            )
+            continue
         if not paths:
             # A buttonhole or seam slit must not count as an extra leg opening.
             threshold = _opening_width(p, side, forward) * 0.05
@@ -1771,5 +1782,8 @@ def bake_garments(
             }
         )
     if not result:
+        if closed_islands:
+            raise ValueError(
+                "上下拖拽：衣物是封闭网格，没有可抓取的开口边界，请换用开口的衣物或改用其它拖拽模式")
         raise ValueError("上下拖拽：没有有效衣物连通部分")
     return result
