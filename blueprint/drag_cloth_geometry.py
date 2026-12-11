@@ -976,6 +976,8 @@ def bake_garments(
     body_skin_faces=0,
     reference_body_faces=None,
     automatic_rows=None,
+    *,
+    proxy_control_only=False,
 ):
     """Return one independently controlled runtime per welded cloth component."""
     positions = np.asarray(positions, float)
@@ -1215,7 +1217,7 @@ def bake_garments(
             rim_levels = p[openings[opening_by_zone[zone]]] @ up
             start_level = path[0] @ up
             offset = max(float(rim_levels.min() - start_level), float(start_level - rim_levels.max()), 0)
-            if offset > max(height * 0.1, 0.01):
+            if not proxy_control_only and offset > max(height * 0.1, 0.01):
                 raise ValueError(
                     "穿脱箭头起点应放在衣物开口平面附近；请移动起点后重新生成"
                 )
@@ -1247,6 +1249,8 @@ def bake_garments(
         skin_partition = None
         if paths and not two_ended:
             travel = max(float(np.linalg.norm(path[1] - path[0])) for _, path in paths)
+            if proxy_control_only:
+                travel = min(travel, height * .5)
             manual_target = 1 - travel / height
             if not sliding:
                 manual_anchor = (
@@ -1652,7 +1656,7 @@ def bake_garments(
                 )
                 path_controls[zone] = (code, maximum)
                 path_axes[zone] = (*_unit(arrow), length)
-            if manual_target is not None and not sliding and config[12, 3] < 0.5:
+            if manual_target is not None and not proxy_control_only and not sliding and config[12, 3] < 0.5:
                 connected = surface_track_component(
                     positions,
                     body_faces,
@@ -1681,7 +1685,7 @@ def bake_garments(
                             "穿脱行程没有连通的身体端点截面，请将端点放回碰撞体覆盖范围"
                         )
                 local_owners = np.where(connected, 3, 0).astype(np.uint32)
-            elif manual_target is not None and sliding:
+            elif manual_target is not None and not proxy_control_only and sliding:
                 connected = surface_track_component(
                     positions,
                     body_faces,

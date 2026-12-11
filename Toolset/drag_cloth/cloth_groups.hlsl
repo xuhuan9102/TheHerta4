@@ -256,6 +256,7 @@ void Control()
  }
  GroupMemoryBarrierWithGroupSync();if(RepairSkip!=0)return;
  uint phase=(uint)IniParams[116].x;
+ bool explicitSheet = ClosedDomain() && ManualSurface() && !IntrinsicSurface();
  uint sourceCount,stride,particleCount,pstride,edges,faceCount,hemCount,ec,fc,bc,order;
  Source.GetDimensions(sourceCount,stride);Particles.GetDimensions(particleCount,pstride);Constraints.GetDimensions(edges);
  Faces.GetDimensions(faceCount);HemParams.GetDimensions(hemCount);EdgeOffsets.GetDimensions(ec);FaceOffsets.GetDimensions(fc);
@@ -276,7 +277,7 @@ void Control()
  {
   bool active=GarmentAmount(State[0].xy)>=1e-5 || GarmentAmount(float2(State[8].x,State[10].x))>=1e-5;
   bool sleeping=State[ClothSleepRow()].x>.5;
-  Cold=active && !sleeping && State[23].w>=.5 && (IntrinsicSurface() || phase!=2 || ((Branched() || HullCount[0]>0) && (!TwoEnded() || HullCount[1]>0)))?1:0;
+  Cold=active && !sleeping && State[23].w>=.5 && (IntrinsicSurface() || explicitSheet || phase!=2 || ((Branched() || HullCount[0]>0) && (!TwoEnded() || HullCount[1]>0)))?1:0;
   if(Cold==0 && active && !sleeping){float4 health=State[23];health.w=0;State[23]=health;}
  }
  GroupMemoryBarrierWithGroupSync();
@@ -309,7 +310,29 @@ void Control()
   }
   GroupMemoryBarrierWithGroupSync();
  }
- if(phase==2 && !IntrinsicSurface())
+ if (phase == 2 && explicitSheet)
+ {
+  float fraction = (IniParams[119].x + 1) / ClothSubsteps(State[ClothWorkRow()]);
+  float progress = lerp(Parameters.x, Parameters.y, fraction);
+  float displacement = GarmentInterval(float2(progress, 0)).y - 1;
+  [loop] for (uint hem = lane; hem < HEM_COUNT; hem += THREADS)
+  {
+   uint node = (uint)HemParams[hem].w;
+   float3 target = Source[Representatives[node]].position + UpAxis.xyz * (displacement * FootAndHeight.w);
+   float level = ReferenceBodyLevel(Representatives[node]) + displacement;
+   float3 q, bary, normal;
+   uint contactTriangle;
+   float signedDistance;
+   if (TrackBodyLevel(target, ContactSeed(node), NodeRegion(node), level, 0, q, bary, normal, contactTriangle, signedDistance))
+    target = q + normal * (ClothGap() * Parameters.z);
+   float3 outside;
+   if (BodyContactTarget(target, ContactSeed(node), ClothGap() * Parameters.z, .035 * Parameters.z, outside))
+    target = outside;
+   SetHem(hem, target);
+  }
+  GroupMemoryBarrierWithGroupSync();
+ }
+ if(phase==2 && !IntrinsicSurface() && !explicitSheet)
  {
   float fraction=(IniParams[119].x+1)/ClothSubsteps(State[ClothWorkRow()]);
   float2 progress=float2(lerp(Parameters.x,Parameters.y,fraction),lerp(State[10].x,State[10].y,fraction));

@@ -684,6 +684,7 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
         name_key,
     )
     garments, bodies, garment_regions = [], [], []
+    surface_gap = min(max(float(getattr(node, "cloth_surface_gap_mm", 1.0)), 0), 30) * .001
     reference_cache = {}
     collider_objects = [
         ref.object
@@ -830,7 +831,10 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
             if not len(affected):
                 raise ValueError(f"上下拖拽：区域 {track_zone} 没有命中可整体滑移的衣物面")
             try:
-                track = bake_limb_track(positions, normals, affected, reference_body_faces, weights, indices, path, base)
+                track = bake_limb_track(
+                    positions, normals, affected, reference_body_faces, weights, indices, path, base,
+                    surface_gap=surface_gap,
+                )
             except ProxySectionCoverageError as error:
                 raise ValueError(f"上下拖拽：区域 {track_zone} 的整体滑移缺少连续的碰撞体截面：{error}") from error
             # The existing grab/state machine still needs a local cuff frame.
@@ -858,6 +862,7 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
                     reference_body_faces=reference_body_faces,
                     automatic_rows=automatic_rows,
                     manual_paths=paths,
+                    proxy_control_only=track is not None,
                 )
             except ValueError as error:
                 zones = "、".join(str(zone) for zone in sorted({control[0] for control in controls}))
@@ -871,6 +876,7 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
             baked = [data]
             data["proxy_rows"], data["proxy_track"] = track
             data["map"][track[0]] = np.minimum(data["map"][track[0]], int(data["config"][0, 0]) - 1)
+            data["path_controls"][track_zone] = (1, 1.0)
             data["path_axes"][track_zone] = (*axis, length)
         elif proxy_faces is not None and baked:
             zone = geometry_paths[0][0]
@@ -882,7 +888,7 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
             try:
                 rows, track_data = bake_limb_track(
                     positions, normals, proxy_faces, body_faces[surface], weights, indices,
-                    compression_path, base, compression_frame=cfg[6:8, :3],
+                    compression_path, base, compression_frame=cfg[6:8, :3], surface_gap=surface_gap,
                 )
             except ProxySectionCoverageError as error:
                 if geometry_paths is not authored_paths:
@@ -981,9 +987,7 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
         )
     for index, data in enumerate(garments):
         cfg = data["config"]
-        cfg[2, 2] = (
-            min(max(float(getattr(node, "cloth_surface_gap_mm", 1.0)), 0), 30) * 0.001
-        )
+        cfg[2, 2] = surface_gap
         body_faces = bodies[data["body_index"]]["faces"]
         old_span = float(cfg[13, 3])
         if cfg[13, 2] > 0.5:
@@ -1262,6 +1266,8 @@ class _Emitter:
             f"z126 = {self.var}passive",
             f"w126 = {self.var}control_due_g{g}",
             "y127 = 0",
+            "z127 = $screenW",
+            "w127 = $screenH",
         ]
 
     def bindings(self, g, slot):
@@ -1468,6 +1474,7 @@ class _Emitter:
             self.s(call("Stabilize"), [
                 "cs = " + path + "/stabilize.hlsl",
                 "cs-t24 = ref " + self.r("NativeInput"),
+                "cs-t75 = ref " + r("Rest"),
                 "cs-t77 = ref " + r("State"),
                 "cs-t82 = ref " + r("Config"),
                 "cs-t85 = ref " + r("Representatives"),

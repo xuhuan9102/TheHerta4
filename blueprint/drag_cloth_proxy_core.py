@@ -42,6 +42,17 @@ def convex_polygon(points):
     return np.asarray(half(ordered) + half(reversed(ordered))).reshape(-1, 2)
 
 
+def _polygon_center(hull):
+    reference = hull.mean(axis=0)
+    points = hull - reference
+    following = np.roll(points, -1, axis=0)
+    cross = points[:, 0] * following[:, 1] - points[:, 1] * following[:, 0]
+    area = cross.sum() * .5
+    if area <= 1e-5:
+        return reference, area
+    return reference + np.sum((points + following) * cross[:, None], axis=0) / (6 * area), area
+
+
 def section_hull(triangles, level, hint, span=None):
     # Shift off any exact coplanar vertices to keep each cut segment two-ended.
     heights = triangles[:, :, 2] - (level + 2e-8)
@@ -64,9 +75,7 @@ def section_hull(triangles, level, hint, span=None):
         hull = convex_polygon(samples[component])
         if len(hull) < 3:
             continue
-        following = np.roll(hull, -1, axis=0)
-        area = .5 * np.sum(hull[:, 0] * following[:, 1] - hull[:, 1] * following[:, 0])
-        midpoint = hull.mean(axis=0)
+        midpoint, area = _polygon_center(hull)
         if area > 1e-5:
             options.append((np.linalg.norm(midpoint - hint), midpoint, hull))
     if not options:
@@ -76,7 +85,7 @@ def section_hull(triangles, level, hint, span=None):
         nearby = [polygon for distance, _, polygon in options if distance < span]
         if len(nearby) > 1:
             hull = convex_polygon(np.concatenate(nearby))
-            midpoint = hull.mean(axis=0)
+            midpoint, _ = _polygon_center(hull)
     delta = np.roll(hull, -1, axis=0) - hull
     normals = unit(delta[:, [1, 0]] * [1, -1])
     return midpoint, np.column_stack((normals, -np.sum(normals * hull, axis=1)))
@@ -317,7 +326,7 @@ class Followers:
         # Keep any original penetration allowance in the imported visual mesh.
         self.floor = np.minimum(self.body.gap(vertices), 0)
 
-    def publish(self, pose):
+    def publish(self, pose, clearance=None):
         quad = pose[self.ids]
         frames = local_frames(quad, self.u, self.v)
         singular = np.linalg.norm(frames[:, :, 2], axis=1) < .5
@@ -326,6 +335,7 @@ class Followers:
         _, theta, _ = self.body.parameters(pose)
         rays = np.column_stack((np.cos(theta), np.sin(theta)))
         soft = positions[self.soft].copy()
+        floor = self.floor[self.soft] if clearance is None else np.maximum(self.floor[self.soft], clearance)
         if not self.offset_follows_frame:
             # A broad skirt or paired opening spans multiple body branches.
             # Average the proxy displacement before applying it to the whole
@@ -337,7 +347,7 @@ class Followers:
                 soft = self.soft_rest + self.soft_basis @ (self.envelope_fit @ displacement)
             if len(soft):
                 _, _, radius = self.body.parameters(soft)
-                deficit = np.maximum(self.floor[self.soft] - self.body.gap(soft), 0)
+                deficit = np.maximum(floor - self.body.gap(soft), 0)
                 expansion = min(float(np.max(deficit / np.maximum(radius, .01), initial=0)), .16)
                 # Cap the common correction and report residual penetration.
                 # A small feature near the axis must not inflate the whole garment.
@@ -345,7 +355,7 @@ class Followers:
         # Spread collision corrections through the shared support nodes.
         # Nearby pieces get the same continuous correction field.
         for _ in range(6 if self.offset_follows_frame else 0):
-            deficit = np.maximum(self.floor[self.soft] - self.body.gap(soft), 0)
+            deficit = np.maximum(floor - self.body.gap(soft), 0)
             if deficit.max(initial=0) < 1e-6:
                 break
             lift = np.zeros(len(pose))

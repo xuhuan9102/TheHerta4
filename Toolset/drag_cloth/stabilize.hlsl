@@ -1,6 +1,7 @@
 #include "constants.hlsli"
 #include "common.hlsli"
 Buffer<uint> Representatives : register(t85);
+Buffer<float4> Rest : register(t75);
 Buffer<float4> State : register(t77);
 Buffer<float4> Edges : register(t113);
 RWStructuredBuffer<Particle> Particles : register(u0);
@@ -12,8 +13,16 @@ groupshared uint BiggestMove;
 
 float3 NativePosition(uint i) { return Source[Representatives[i]].position; }
 
-float3 StabilizationBase(float3 native, float3 up, float4 foot, float2 interval)
+float3 StabilizationBase(uint particle, float3 native, float3 up, float4 foot, float2 interval)
 {
+    if (ClosedDomain() && ManualSurface() && !IntrinsicSurface() && !TwoEnded() && foot.w > 1e-6)
+    {
+        float level = Rest[particle * 2 + 1].z;
+        float target = MaterialProfile(level, State[0].xy).x;
+        // Retain room for the open sheet to travel while its cuff gathers.
+        float displacement = lerp(interval.y - 1, target - level, .55);
+        return native + up * (displacement * foot.w);
+    }
     if (!TwoEnded() || foot.w <= 1e-6)
         return native;
     float level = saturate(dot(native - foot.xyz, up) / foot.w);
@@ -56,7 +65,7 @@ void main(uint lane : SV_GroupIndex)
     for (uint i = lane; i < count; i += 64)
     {
         if (Representatives[i] >= nativeCount) { common = 0; continue; }
-        float3 offset = Particles[i].current.xyz - StabilizationBase(NativePosition(i), up, foot, interval);
+        float3 offset = Particles[i].current.xyz - StabilizationBase(i, NativePosition(i), up, foot, interval);
         float dist = length(offset);
         if (!isfinite(dist)) { common = 0; continue; }
         if (dist > limitMotion) common = min(common, limitMotion / max(dist, 0.000001));
@@ -69,8 +78,8 @@ void main(uint lane : SV_GroupIndex)
         if (edge.w > 0.5 || a >= count || b >= count || Representatives[a] >= nativeCount || Representatives[b] >= nativeCount)
             continue;
         float3 nativeA = NativePosition(a), nativeB = NativePosition(b);
-        float3 base = StabilizationBase(nativeA, up, foot, interval)
-            - StabilizationBase(nativeB, up, foot, interval);
+        float3 base = StabilizationBase(a, nativeA, up, foot, interval)
+            - StabilizationBase(b, nativeB, up, foot, interval);
         float3 solved = Particles[a].current.xyz - Particles[b].current.xyz;
         float original = length(nativeA - nativeB);
         float result = length(solved);
@@ -94,7 +103,7 @@ void main(uint lane : SV_GroupIndex)
         {
             if (Representatives[i] >= nativeCount) continue;
             Particle p = Particles[i];
-            float3 base = StabilizationBase(NativePosition(i), up, foot, interval);
+            float3 base = StabilizationBase(i, NativePosition(i), up, foot, interval);
             p.current.xyz = blend <= 0 ? base : lerp(base, p.current.xyz, blend);
             p.previous.xyz = p.current.xyz;
             Particles[i] = p;

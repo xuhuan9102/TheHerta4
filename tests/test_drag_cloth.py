@@ -132,6 +132,118 @@ class GarmentGeometryTests(unittest.TestCase):
         np.testing.assert_allclose(field, p[:, 2], atol=1e-6)
         self.assertTrue(np.isfinite(field).all())
 
+    def test_proxy_render_track_limits_spikes_without_splitting_the_seam(self):
+        proxy = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy")
+        vertices = .01 * np.array([
+            [0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 0, 0], [1, 1, 0],
+            [5, 0, 0], [6, 0, 0], [5, 1, 0],
+        ])
+        faces = np.array([[0, 1, 2], [3, 4, 2], [5, 6, 7]])
+        normals = np.tile([0., 0., 1.], (len(vertices), 1))
+        displaced = vertices + [0, .1, 0]
+        displaced[1, 0] += .7
+        repaired, repaired_normals = proxy.ProxyRenderStretch(vertices, faces).apply(displaced, normals)
+
+        def lengths(points):
+            triangles = points[faces]
+            return np.linalg.norm(triangles - np.roll(triangles, 1, axis=1), axis=2)
+
+        self.assertLess(np.max(lengths(repaired) / lengths(vertices)), 1.9)
+        np.testing.assert_array_equal(repaired[1], repaired[3])
+        np.testing.assert_array_equal(repaired[5:], displaced[5:])
+        np.testing.assert_allclose(np.linalg.norm(repaired_normals, axis=1), 1.0)
+        healthy = vertices + [0, .1, 0]
+        np.testing.assert_array_equal(proxy.ProxyRenderStretch(vertices, faces).apply(healthy, normals)[0], healthy)
+        split = healthy.copy()
+        split[[1, 3], 0] += [.7, -.7]
+        joined, _ = proxy.ProxyRenderStretch(vertices, faces).apply(split, normals)
+        np.testing.assert_allclose(joined, healthy)
+
+    def test_proxy_render_track_restores_compressed_faces(self):
+        proxy = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy")
+        vertices = .01 * np.array([[0, 0, 0], [2, 0, 0], [1, 1, 0], [2, 1, 0]])
+        faces = np.array([[0, 1, 2], [2, 1, 3]])
+        normals = np.tile([0., 0., 1.], (len(vertices), 1))
+        compressed = vertices.copy()
+        compressed[:, 1] = 0
+        stretch = proxy.ProxyRenderStretch(vertices, faces)
+        repaired, normals = stretch.apply(compressed, normals)
+
+        repaired_areas = np.linalg.norm(stretch._face_normals(repaired, faces), axis=1)
+        self.assertTrue(np.all(repaired_areas >= .98 * stretch.minimum_areas))
+        left, right = faces, np.roll(faces, 1, axis=1)
+        self.assertTrue(np.all(np.linalg.norm(repaired[left] - repaired[right], axis=2)
+                               >= .98 * .65 * np.linalg.norm(vertices[left] - vertices[right], axis=2)))
+        np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1)
+
+    def test_compression_treats_a_wide_detached_hoop_as_a_rigid_follower(self):
+        proxy = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy")
+        sleeve = [[0, 0, 0], [0, .2, .5], [.2, 0, 1]]
+        hoop = [[-.2, 0, .5], [0, .2, .55], [.2, 0, .5]]
+        vertices = np.array(sleeve + hoop)
+        labels = np.array([0, 0, 0, 1, 1, 1])
+        self.assertEqual(proxy._rigid_islands(vertices, labels, axial_only=True), [1])
+        self.assertEqual(proxy._rigid_islands(vertices, labels, axial_only=False), [])
+
+    def test_compression_guides_keep_separate_leg_sections(self):
+        proxy = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy")
+        left, _, lf = cylinder(-.14, .05, height=1.1)
+        right, _, rf = cylinder(.14, .05, height=1.1)
+        cloth_left, _, cf = cylinder(-.14, .056, height=.8)
+        cloth_right, _, _ = cylinder(.14, .056, height=.8)
+        cloth = np.concatenate((cloth_left, cloth_right)) + [0, 0, .1]
+        body = np.concatenate((left[lf], right[rf]))
+        labels = np.repeat([0, 1], len(cloth_left))
+        guides, weights = proxy._proxy_guides(body, cloth, .1, .9, "compress", labels, [])
+
+        self.assertEqual(len(guides), 2)
+        self.assertTrue(np.all(guides[0].centers[:, 0] < -.1))
+        self.assertTrue(np.all(guides[1].centers[:, 0] > .1))
+        np.testing.assert_allclose(weights[0][labels == 0], 1)
+        np.testing.assert_allclose(weights[1][labels == 1], 1)
+
+    def test_sliding_hoop_rebases_on_the_destination_section(self):
+        core = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy_core")
+        proxy = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy")
+        body, _, faces = cylinder(0, .07, height=1)
+        body[:, :2] *= (.7 + .3 * body[:, 2])[:, None]
+        body[:, 0] += .08 * body[:, 2]
+        hoop, normals, _ = cylinder(.064, .073, height=.012, cap_bottom=False)
+        hoop[:, 2] += .8
+        guide = core.BodySections(body[faces], hoop, .15, .9, 40)
+
+        self.assertTrue(proxy._sliding_hoop(hoop, .5))
+        moved, _ = proxy._move_hoop(hoop, normals, guide, .5, 1)
+
+        np.testing.assert_allclose(moved[:, 2], hoop[:, 2] - .5)
+        self.assertLess(abs(moved[:, 0].mean() - .0245), .002)
+        self.assertLess(np.ptp(moved[:, 1]), np.ptp(hoop[:, 1]))
+
+    def test_compression_path_separates_the_cuff_stop_from_the_fixed_band(self):
+        proxy = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy")
+        rest = np.array([[x, y, 0] for x in np.linspace(0, 1, 101) for y in (0, .1)])
+        face_start = np.arange(0, 200, 2)
+        faces = np.column_stack((face_start, face_start + 1, face_start + 2, face_start + 3))[:, [[0, 1, 2], [1, 3, 2]]].reshape(-1, 3)
+        start, end = np.array([.2, 0, 0]), np.array([.6, 0, 0])
+        travel = proxy.CompressionPath(rest, faces, start, end, branched=False)
+        normals = np.broadcast_to([0, 0, 1.], rest.shape)
+        for progress in (0, .25, .5, .75, 1.):
+            proposed = rest + progress * (end - start)
+            result = travel.apply(proposed, rest, progress, normals)
+            np.testing.assert_allclose(result[40], start + progress * (end - start))
+            self.assertTrue(np.all(result[rest[:, 0] <= .6, 0] <= .6 + 1e-9))
+        was_fixed = rest[:, 0] > .6
+        np.testing.assert_allclose(result[was_fixed, 0], rest[was_fixed, 0])
+        still_fixed = (np.linalg.norm(result - rest, axis=1) < .003) & was_fixed
+        self.assertLessEqual(np.count_nonzero(still_fixed), np.count_nonzero(was_fixed) / 2)
+
+    def test_single_limb_ownership_uses_the_dominant_cloth_area(self):
+        proxy = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy")
+        body = np.array([[[-1, 0, 0], [-1, 1, 0], [-1, 0, 1]], [[1, 0, 0], [1, 1, 0], [1, 0, 1]]])
+        vertices = np.array([[.1, 0, 0], [.1, 1, 0], [.1, 0, 3], [-.1, 0, 0], [-.1, 1, 0], [-.1, 0, 1]])
+        np.testing.assert_array_equal(proxy._same_limb(body, vertices, np.array([[0, 1, 2], [3, 4, 5]])),
+                                      [False, True])
+
     def test_intrinsic_surface_coordinate_does_not_inherit_an_overhang_extremum(self):
         p, _n, f = cylinder(0, 0.1, rings=31, sides=24, cap_bottom=True, cap_top=True)
         original = p[:, 2].copy()
@@ -2759,6 +2871,7 @@ RWBuffer<float4> Result : register(u0);
                 settings.include_objects = settings.include_objects[:1]
                 settings.cloth_proxy_enabled = True
                 settings.cloth_limb_slide = limb_slide
+                node.cloth_surface_gap_mm = 2.5
                 start, end = np.eye(4), np.eye(4)
                 start[:3, 3] = (-.12, 0, 1)
                 end[:3, 3] = (-.12, 0, .8)
@@ -2771,7 +2884,7 @@ RWBuffer<float4> Result : register(u0);
                 with patch.object(
                     self.exporter, "bake_limb_track",
                     return_value=(np.arange(3, dtype="<u4"), np.zeros((17, 3, 4, 4), "<f4")),
-                ):
+                ) as bake_track:
                     comp["cloth"] = self.exporter.bake_component(
                         node, temp, sections, comp, "unit", clothes, body, self.mod._blender_object_key,
                     )
@@ -2783,6 +2896,9 @@ RWBuffer<float4> Result : register(u0);
                 self.assertIn("#define PROXY_SAMPLES 17", shader.read_text("utf8"))
                 axes = np.fromfile(directory / "control_axes.buf", "<f4").reshape(-1, 4)
                 np.testing.assert_allclose(axes[0], (0, 0, -1, .2))
+                self.assertEqual(bake_track.call_args.kwargs["surface_gap"], .0025)
+                cfg = np.fromfile(directory / "config.buf", "<f4").reshape(-1, 4)
+                self.assertAlmostEqual(float(cfg[2, 2]), .0025)
 
     def test_compression_proxy_binds_other_included_meshes_away_from_the_cuff(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -3128,19 +3244,25 @@ RWBuffer<float4> Result : register(u0);
                 runner.frame(hit_row=row)
                 runner.frame(600, True, row, zone=0, cursor_x=800, camera_basis=basis)
                 for step in range(1, 9):
-                    runner.frame(600, True, row, zone=0, cursor_x=800 + 8 * step, camera_basis=basis)
+                    runner.frame(600, True, row, zone=0, cursor_x=800 + 16 * step, camera_basis=basis)
                 before = state()[0, 0]
                 epoch = state()[2, 0]
-                self.assertGreater(before, 0.05)
-                runner.frame(600, False, row, zone=0, cursor_x=864, camera_basis=basis)
-                runner.frame(600, True, row, zone=1, cursor_x=864, camera_basis=basis)
+                self.assertAlmostEqual(before, 128 / 1920, places=5)
+                runner.frame(600, False, row, zone=0, cursor_x=928, camera_basis=basis)
+                runner.frame(600, True, row, zone=1, cursor_x=928, camera_basis=basis)
                 np.testing.assert_allclose(state()[14, :2], [0, -1], atol=1e-5)
-                runner.frame(592, True, row, zone=1, cursor_x=864, camera_basis=basis)
+                runner.frame(592, True, row, zone=1, cursor_x=928, camera_basis=basis)
                 self.assertAlmostEqual(state()[0, 0], before, places=6)
                 self.assertEqual(state()[2, 0], epoch)
-                runner.frame(600, True, row, zone=1, cursor_x=864, camera_basis=basis)
+                runner.frame(600, True, row, zone=1, cursor_x=928, camera_basis=basis)
                 self.assertGreater(state()[0, 0], 0.025)
                 self.assertLess(state()[0, 0], before)
+                runner.frame(900, True, row, zone=1, cursor_x=928, camera_basis=basis)
+                self.assertEqual(state()[0, 0], 0)
+                runner.frame(873, True, row, zone=1, cursor_x=928, camera_basis=basis)
+                self.assertAlmostEqual(state()[0, 0], .025, places=6)
+                runner.frame(810, True, row, zone=1, cursor_x=928, camera_basis=basis)
+                self.assertAlmostEqual(state()[0, 0], .025, places=6)
             finally:
                 runner.close()
 

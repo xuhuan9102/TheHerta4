@@ -12,6 +12,7 @@ Buffer<uint> Representatives : register(t85);
 Buffer<float4> PaletteDecision : register(t96);
 StructuredBuffer<Blend> SkinWeights : register(t97);
 Buffer<float4> FrozenDisplay : register(t99);
+Buffer<uint> DisplayBodySeeds : register(t121);
 Buffer<float4> Skeleton1 : register(t2);
 Buffer<float4> Skeleton2 : register(t3);
 RWBuffer<float> Output : register(u0);
@@ -85,6 +86,34 @@ float3 ParticleNormal(uint particle){return DisplayNormals[particle].xyz;}
     p+=residual;
     float travel=Sliding()?abs(1-Config[4].x):0;
     if(!all(isfinite(p)) || distance(p,vertex.position)>Config[6].w*State[8].z*(1.7+travel))return;
+    // The reconstructed render surface can cross the body between solver particles.
+    if (SheetCollision())
+    {
+        float scale = max(State[8].z, .5);
+        float gap = ClothGap();
+        uint seed = DisplayBodySeeds[particle];
+        if (ManualSurface() && ClosedDomain() && !IntrinsicSurface())
+        {
+            float3 surface, bary, outward;
+            float distance;
+            uint triangleIndex;
+            ClosestBodyGroup(p, seed, 3, surface, bary, outward, triangleIndex, distance);
+            if (distance > gap * scale && distance < .06 * scale && dot(outward, vertex.normal) > .15)
+            {
+                float follow = smoothstep(0, .22, GarmentAmount(State[0].xy));
+                float3 axis = State[5].xyz;
+                float3 transverse = outward - axis * dot(outward, axis);
+                p -= transverse * (.42 * follow * min(distance - gap * scale, .024 * scale));
+                seed = triangleIndex;
+            }
+        }
+        float3 contact;
+        if (BodyContactTarget(p, seed, gap * scale, .025 * scale, contact))
+        {
+            float3 correction = contact - p;
+            p += correction * min(1.0, .016 * scale / max(length(correction), 1e-6));
+        }
+    }
     vertex.position=p;vertex.normal=SafeUnit(normal,vertex.normal);
     vertex.tangent.xyz=SafeUnit(vertex.tangent.xyz-vertex.normal*dot(vertex.tangent.xyz,vertex.normal),vertex.tangent.xyz);
     uint base=row*VERTEX_FLOATS;

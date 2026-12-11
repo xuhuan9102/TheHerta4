@@ -458,7 +458,7 @@ bool BodyLevelPoint(uint tri,uint group,float3 p,float level,float3 radial,out f
  else
  {
   uint channels;BodyChannels.GetDimensions(channels);
-  if(Config[15].z>.5 && channels>=7 && BodyChannels[0].w>.5)
+  if(Config[15].z>.5 && channels>=7 && BodyChannels[0].w>.5 && dot(radial,radial)>.5)
   {
    uint channel=Sliding()?BodyRegion(tri):group;
    float3 center=BodyChannelCenter(channel,level),perp=cross(Config[6].xyz,radial);

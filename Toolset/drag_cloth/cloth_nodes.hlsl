@@ -351,6 +351,7 @@ void Control()
                             b.x=code==3?(Rest[particle*2+1].z>=.5?0:1):(code==1?0:1);
                             float signValue=b.x<.5?-1:1;
                             float3 direction=State[5].xyz*signValue;
+                            float3 travel=0;
                             uint axesCount;ControlAxes.GetDimensions(axesCount);
                             if (zone < axesCount && ControlAxes[zone].w > 0)
                             {
@@ -358,7 +359,8 @@ void Control()
                                 hit.weights=OriginalBlend[row*2];
                                 hit.indices=asuint(OriginalBlend[row*2+1]);
                                 float4 mx,my,mz;Rows(hit,mx,my,mz);
-                                direction=SafeUnit(Rotate(mx,my,mz,ControlAxes[zone].xyz),direction);
+                                travel=Rotate(mx,my,mz,ControlAxes[zone].xyz * ControlAxes[zone].w);
+                                direction=SafeUnit(travel,direction);
                             }
                             float2 projected=n>9?ClothScreenDirection(direction,Detect[8],Detect[9]):0;
                             float lengthValue=length(projected);
@@ -366,6 +368,14 @@ void Control()
                             projected=basisValid && isfinite(lengthValue) && lengthValue>1e-8?projected/lengthValue:float2(0,signValue);
                             float maximum=ControlZones[zone].w>.5?ControlZones[zone].y:1;
                             State[14]=float4(projected,maximum,1);
+                            if (basisValid)
+                            {
+                                float2 pathPixels=ClothScreenDirection(travel,Detect[8],Detect[9]);
+                                pathPixels*=max(IniParams[127].zw,1);
+                                float pixels=length(pathPixels);
+                                if (pixels>=6 && isfinite(pixels))
+                                    State[14]=float4(pathPixels/pixels,maximum,-maximum/pixels);
+                            }
                         }
                     }
                     else
@@ -382,10 +392,12 @@ void Control()
     }
     if(held && a.z>.5 && b.x>=0)
     {
-        if(TwoEnded() || State[14].w>.5)
+        if(TwoEnded() || State[14].w!=0)
         {
-            float2 motion=float2((cursorX-b.y)/max(IniParams[117].w,1),(cursor-a.w)/screen);
-            float delta=clamp(dot(motion,State[14].xy)*1.6,-Config[4].z,Config[4].z);
+            float2 pixels=float2(cursorX-b.y,cursor-a.w);
+            float2 motion=pixels/float2(max(IniParams[117].w,1),screen);
+            float delta=State[14].w<0?dot(pixels,State[14].xy)*(-State[14].w)
+                :clamp(dot(motion,State[14].xy)*1.6,-Config[4].z,Config[4].z);
             if(!TwoEnded() && State[14].w>1.5)
             {
                 if(Config[0].w>.5){a.x=saturate(a.x+delta);a.y=a.x;}
