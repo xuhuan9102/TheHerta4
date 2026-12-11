@@ -102,6 +102,7 @@ _LOGIC_NAME = types.SimpleNamespace(
     HIMI="HIMI",
     GIMI="GIMI",
     GF2="GF2",
+    ZZMI="ZZMI",
     YYSLS="YYSLS",
     SnowBreak="SnowBreak",
     WWMI="WWMI",

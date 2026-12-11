@@ -489,6 +489,8 @@ class ExportUtils:
     def build_unity_obj_buffer_result(
         obj: bpy.types.Object,
         d3d11_game_type: D3D11GameType,
+        *,
+        drawcall_loop_ranges=(),
     ) -> UnityBufferBuildResult:
         ObjBufferHelper.check_and_verify_attributes(obj=obj, d3d11_game_type=d3d11_game_type)
 
@@ -523,6 +525,7 @@ class ExportUtils:
             element_vertex_ndarray=element_vertex_ndarray,
             d3d11_game_type=d3d11_game_type,
             dtype=element_context.total_structured_dtype,
+            drawcall_loop_ranges=drawcall_loop_ranges,
         )
         TimerUtils.end_stage("索引去重与Buffer构建")
 
@@ -680,6 +683,8 @@ class ExportUtils:
         element_vertex_ndarray: numpy.ndarray,
         d3d11_game_type: D3D11GameType,
         dtype: numpy.dtype,
+        *,
+        drawcall_loop_ranges=(),
     ):
         if (
             GlobalConfig.logic_name == LogicName.GF2
@@ -726,6 +731,10 @@ class ExportUtils:
                     ib,
                 )
             )
+            if drawcall_loop_ranges:
+                from ..common.zzmi_seam_shading import align_exact_seam_frames
+
+                align_exact_seam_frames(unique_element_vertex_ndarray, ib, drawcall_loop_ranges)
 
         index_loop_id_dict = dict(enumerate(unique_first_loop_indices.tolist()))
 

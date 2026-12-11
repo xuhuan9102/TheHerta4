@@ -598,6 +598,7 @@ class SubMeshModel:
         obj_buffer_result = ExportUtils.build_unity_obj_buffer_result(
             obj=submesh_merged_obj,
             d3d11_game_type=self.d3d11_game_type,
+            drawcall_loop_ranges=self.drawcall_loop_ranges,
         )
         self.ib = obj_buffer_result.ib
         self.category_buffer_dict = obj_buffer_result.category_buffer_dict
