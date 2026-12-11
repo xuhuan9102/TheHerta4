@@ -67,6 +67,43 @@ drawindexed = 3,3,0
         assert result is None
 
 
+def test_emitter_export_keeps_numbered_meshes_distinct(tmp_path):
+    from importlib import import_module
+    helper = import_module(node.__package__+'.fluid_surface_frame')
+    rows = np.zeros((9, 10), dtype='<f4')
+    rows[:, 0] = np.arange(9)
+    (tmp_path/'position.buf').write_bytes(rows.tobytes())
+    (tmp_path/'index.buf').write_bytes(struct.pack('<9I', *range(9)))
+    host = tmp_path/'model.ini'
+    host.write_text('''[Resource12345678Position]
+stride = 40
+filename = position.buf
+[ResourceIndices]
+format = DXGI_FORMAT_R32_UINT
+filename = index.buf
+[TextureOverrideBody]
+ib = ResourceIndices
+; [mesh:LOD0.12345678-3-0.Body.002_copy]
+drawindexed = 3,0,0
+; [mesh:LOD0.12345678-3-0.Body_copy.001]
+drawindexed = 3,3,0
+; [mesh:LOD0.12345678-3-0.Body.001_copy]
+drawindexed = 3,6,0
+''', encoding='utf-8')
+    emitters = [_emitter(object_name='LOD0.12345678-3-0.Body'+suffix,
+                         first_index=-1, ib_file='', base_vertex=0)
+                for suffix in ('', '.001', '.002')]
+
+    _bare_node(emitters)._inject_emitter_hooks(str(tmp_path), 'FluidTest')
+
+    text = host.read_text(encoding='utf-8')
+    for i, (emitter, first) in enumerate(zip(emitters, (3, 6, 0))):
+        block = text.split('; nhd-pick %d begin' % i)[1].split('; nhd-pick %d end' % i)[0]
+        assert 'y243 = %d' % first in block.splitlines()
+        np.testing.assert_array_equal(helper.exported_triangle_rows(tmp_path, emitter),
+                                      rows[first:first+3])
+
+
 @pytest.fixture(scope='module')
 def gpu():
     spec = importlib.util.spec_from_file_location('emitter_control_gpu', ROOT/'tools/check_drag_cloth.py')

@@ -292,15 +292,13 @@ def scan_mesh_draws(ini_text, draw_ranges=None):
 
 #: 导出时给物体名追加的后缀。实测 SSMT 导出会把 ``Body 菲欧妮`` 写成
 #: ``Body 菲欧妮_copy``（`菲欧妮.ini:839` 的 ``; [mesh:LOD0.9040e2c4-41253-0.Body 菲欧妮_copy]``），
-#: 而 Blender 里那个物体还叫原名。`.001` / `.002` 是 Blender 自己的重名后缀。
-_EXPORT_SUFFIX_RE = re.compile(r"(?:_copy\d*|\.\d{3,})$", re.IGNORECASE)
+#: Blender 可能把导出复制体命名为 Body_copy.001。Body.001_copy 中的 .001
+#: 则属于源物体，必须保留，避免把 Body 和 Body.001 的绘制范围混用。
+_EXPORT_SUFFIX_RE = re.compile(r"_copy\d*(?:\.\d{3,})?$", re.IGNORECASE)
 
 
 def _strip_export_suffix(name):
-    """剥掉导出/重名后缀，直到稳定。
-
-    为什么循环：Blender 可能给出 ``xxx_copy.001`` 这种叠加后缀。
-    """
+    """剥掉导出复制后缀，保留源物体编号。"""
     cur = name.strip().lower()
     while True:
         nxt = _EXPORT_SUFFIX_RE.sub("", cur).rstrip()
@@ -312,9 +310,8 @@ def _strip_export_suffix(name):
 def mesh_names_match(host_name, blender_name):
     """宿主 ini 里的 mesh 名与 Blender 物体名是否指同一个东西。
 
-    导出常给物体名加后缀（``_copy``、``.001``），也会加前缀（``SSMT_``、角色名），
-    所以先剥后缀、再允许前后缀互含。两边转小写比较——Blender 物体名大小写不稳定，
-    而 ini 注释是导出时写的。
+    导出可给物体名加复制后缀或前缀（``SSMT_``、角色名）。先剥复制后缀，
+    再比较物体名，兼容带前缀的旧导出。
 
     为什么不用原来的 ``endswith`` 互含：``_copy`` 挂在末尾会把后缀匹配整个打断，
     ``'...-56844_copy'.endswith('...-56844')`` 是 False，于是明明同名却匹配不上、
