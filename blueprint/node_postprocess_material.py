@@ -3060,13 +3060,16 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
                 mesh_cond[i] = [if_idx for if_idx, _ in if_stack]
 
         for mesh_index, mesh_name in reversed(mesh_lines_info):
+            mesh_alpha = None if apmi else self._extract_transparency_value_from_mesh_name(mesh_name)
+            if mesh_alpha is not None:
+                mesh_alpha = str(min(1.0, float(mesh_alpha)))
             obj = self.find_object_by_mesh_name(mesh_name, object_filter=self._ttl_material_candidate_filter())
             fx_materials = self.find_matching_materials(obj, "FXMap") if obj is not None else []
             ttl_materials = self.find_matching_materials(obj, "TTLMap") if obj is not None else []
             if fx_materials and ttl_materials:
                 _LOG.warning(f"      TTL: 跳过 '{mesh_name}'（同一物体不能同时启用 FX 与 TTL）")
                 continue
-            if not ttl_materials:
+            if not ttl_materials and mesh_alpha is None:
                 continue
 
             # 块的范围：本 mesh 注释到下一个 mesh 注释之间；若这个块落在 if 分支里，
@@ -3085,11 +3088,12 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
                 block_end = innermost_endif
             block_lines = lines[block_start:block_end]
 
-            # 已有库调用不重复转换，只同步物体名指定的层级。
+            # 已有库调用只同步物体名指定的层级与透明度。
             if any(str(bl).strip().casefold() == _TTL_CALL_LINE.casefold() for bl in block_lines):
                 if not apmi:
-                    layer_index, _weight = self._ttl_layer_settings_for_mesh(mesh_name, obj)
-                    lines[block_start:block_end] = self._ttl_update_existing_layers(block_lines, layer_index)
+                    layer_index, weight = self._ttl_layer_settings_for_mesh(mesh_name, obj)
+                    lines[block_start:block_end] = self._ttl_update_existing_layers(
+                        block_lines, layer_index, opacity=self._ttl_apply_weight(mesh_alpha, weight))
                 continue
             if not any(self._ttl_parse_drawindexed(str(bl).strip()) is not None for bl in block_lines):
                 _LOG.info(f"      TTL: 跳过 '{mesh_name}'（块内无 drawindexed）")
@@ -3113,10 +3117,9 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
             # mask_channel / mask_invert / 遮罩 / _1.._3 全部复位，所以下一个块必须
             # 自己重新交一遍，参数也就不能提到块外。
             param_lines = []
-            # 逐张透明度：材质名带合法 token 且是多材质时，alpha 交给每张自己的切档分支
-            # 去写（块级那条会盖掉分支里的值）。alpha 只看材质名 token，没有就是 1.0；
-            # 物体名的 _透明N 不参与（带 TTLMap 的物体不会再生成透明段）。
-            per_texture_alpha = any(self._ttl_material_has_alpha_token(m) for m in ttl_materials)
+            # 物体名指定常量时仍绑定 TTLMap，由 TTLib 将遮罩覆盖率乘以该常量。
+            per_texture_alpha = mesh_alpha is None and any(
+                self._ttl_material_has_alpha_token(m) for m in ttl_materials)
             alpha_line_provider = None
             if per_texture_alpha and len(ttl_materials) > 1:
                 def alpha_line_provider(material):
@@ -3124,16 +3127,22 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
                     alpha_text = self._ttl_apply_weight(alpha_text, layer_weight)
                     alpha_var = self._ttl_ensure_alpha_variable(alpha_text, all_sections)
                     return "${}TTL{}alpha = {}".format(chr(92), chr(92), alpha_var)
-            ttl_ref_lines, next_swap_key_num = self.generate_material_lines(
-                ttl_materials, r"Resource\TTL\TransparencyTex", "TTLMap", obj, texture_folder, all_sections,
-                {}, material_group_to_swapkey, swap_key_prefix, next_swap_key_num, used_swap_keys,
-                alpha_line_provider=alpha_line_provider)
+            if ttl_materials:
+                ttl_ref_lines, next_swap_key_num = self.generate_material_lines(
+                    ttl_materials, r"Resource\TTL\TransparencyTex", "TTLMap", obj, texture_folder, all_sections,
+                    {}, material_group_to_swapkey, swap_key_prefix, next_swap_key_num, used_swap_keys,
+                    alpha_line_provider=alpha_line_provider)
+            else:
+                ttl_ref_lines = [r"Resource\TTL\TransparencyTex = null"]
             if apmi and not any(line.strip().startswith(r"Resource\TTL\TransparencyTex =") for line in ttl_ref_lines):
                 raise ValueError(f"APMI：无法导出 {mesh_name} 的 TTLMap，请检查材质的贴图文件。")
             param_lines.extend(ttl_ref_lines)
             param_lines.append("${}TTL{}mask_channel = 3".format(chr(92), chr(92)))
             param_lines.append(_TTL_MASK_INVERT_LINE)
-            if alpha_line_provider is None:
+            if mesh_alpha is not None:
+                opacity = self._ttl_apply_weight(mesh_alpha, layer_weight)
+                param_lines.append(r"$\TTL\alpha = " + opacity)
+            elif alpha_line_provider is None:
                 alpha_value = self._ttl_alpha_for_material(ttl_materials[0])
                 alpha_value = self._ttl_apply_weight(alpha_value, layer_weight)
                 alpha_var = self._ttl_ensure_alpha_variable(alpha_value, all_sections)
@@ -3251,14 +3260,18 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
             _LOG.warning(f"      TTL: {warning}")
         return layer_index, weight
 
-    def _ttl_update_existing_layers(self, block_lines, layer_index):
-        """同步已有调用的手动层号，移除自动层注释；绘制参数保持紧邻调用。"""
+    def _ttl_update_existing_layers(self, block_lines, layer_index, *, opacity=None):
+        """同步已有调用的层号与物体透明度，绘制参数保持紧邻调用。"""
         layer_re = re.compile(r"^(\s*)\$\\TTL\\layer_index\s*=", re.IGNORECASE)
+        alpha_re = re.compile(r"^(\s*)\$\\TTL\\alpha\s*=", re.IGNORECASE)
         arg_re = re.compile(r"^\$\\TTL\\_[123]\s*=", re.IGNORECASE)
         result = []
         has_layer = False
         for line in block_lines:
             stripped = str(line).strip()
+            if opacity is not None and (match := alpha_re.match(str(line))):
+                result.append(match[1] + r"$\TTL\alpha = " + opacity)
+                continue
             if re.match(r";\s*auto-layer:", stripped, re.IGNORECASE):
                 continue
             match = layer_re.match(str(line))
@@ -3380,10 +3393,7 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
     def _ttl_alpha_for_material(cls, material):
         """这一张 TTLMap 材质的 TTL 透明度文本：材质名 token，没有就 1.0。
 
-        非法 token（越界 / 百分比等）忽略并告警，按 ``"1.0"`` 处理。物体名的
-        ``_透明N`` 不参与：TTL 与透明代码是二选一的两条链路，带 TTLMap 材质的物体
-        走 TTL 段，透明段整段不生成（见 ``process_texture_override_section``
-        里 phase2 的透明段循环）。
+        非法 token（越界 / 百分比等）忽略并告警，按 ``"1.0"`` 处理。
         """
         material_name = str(getattr(material, "name", "") or "").strip()
         alpha_text, warning = cls._ttl_alpha_token_from_material_name(material_name)

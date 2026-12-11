@@ -3557,15 +3557,15 @@ class MaterialProExportTests(unittest.TestCase):
             content = ini_path.read_text(encoding="utf-8")
             self.assertFalse((Path(temp_dir) / "7fbbcf0d-7116-0_PureTexture.ini").exists())
             self.assertIn("[TextureOverride_MaterialPureTexture_", content)
-            main_content, marker, transparency = content.partition(node.TRANSPARENCY_SECTION_MARKER)
-            self.assertIn("[KeySwap_Diffuse_swapkey151]", main_content)
-            self.assertTrue(marker)
-            shader_name, _ = node.extract_transparency_info_from_mesh_name(mesh_name)
-            self.assertIn(f"; [mesh:{mesh_name}] [vertex_count:239]\nrun = {shader_name}", main_content)
-            self.assertNotIn("drawindexed = 1410,1317828,0", main_content)
-            self.assertIn(f"[{shader_name}]", transparency)
-            self.assertIn("blend_factor[0] = 0.5", transparency)
-            self.assertIn("drawindexed = 1410,1317828,0", transparency)
+            self.assertIn("[KeySwap_Diffuse_swapkey151]", content)
+            self.assertIn(f"; [mesh:{mesh_name}] [vertex_count:239]", content)
+            self.assertIn(r"Resource\TTL\TransparencyTex = null", content)
+            self.assertIn(r"$\TTL\alpha = 0.5", content)
+            self.assertIn(r"$\TTL\_1 = 1410", content)
+            self.assertIn(r"$\TTL\_2 = 1317828", content)
+            self.assertIn(r"run = CommandList\TTL\Draw", content)
+            self.assertNotIn("drawindexed = 1410,1317828,0", content)
+            self.assertNotIn("CustomShaderTransparencyCloth", content)
 
 
 class TtlAlphaMaterialTokenTests(unittest.TestCase):
@@ -3815,8 +3815,7 @@ class TtlAlphaPerTextureExportTests(unittest.TestCase):
             plain_block = _inline_block(plain_sections[plain_section_name], plain_mesh)
             self.assertIn(expected_ref, plain_block)
 
-    def test_ttlmap_object_generates_ttl_only_not_transparency(self):
-        """二选一：物体有 TTLMap 材质 → 只出 TTL 段，``_透明N`` 那条不生成。"""
+    def test_ttlmap_object_uses_mask_and_mesh_alpha_together(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             mesh_name = "Body_透明0.6"
             self._add_object(temp_dir, mesh_name, [("TTLMap_0.4_x", "ttl.png")])
@@ -3824,19 +3823,17 @@ class TtlAlphaPerTextureExportTests(unittest.TestCase):
             _node, transparency_sections = self._run_process_capture(sections, section_name)
 
             block = _inline_block(sections[section_name], mesh_name)
-            self.assertEqual(self._alpha_lines(block), [self._ttl_alpha_line("$TTLAlpha0_4")])
-            constants = "\n".join(sections["[Constants]"])
-            self.assertIn("global $TTLAlpha0_4 = 0.4", constants)
-            self.assertNotIn("TTLAlpha0_6", constants)
+            self.assertEqual(self._alpha_lines(block), [self._ttl_alpha_line("0.6")])
+            self.assertIn(r"Resource\TTL\TransparencyTex = ref Resource_TTLMap_x", block)
+            self.assertIn(r"$\TTL\mask_channel = 3", block)
             self.assertEqual(transparency_sections, {})
             joined = _dump_sections(sections)
             self.assertNotIn("CustomShaderTransparencyCloth", joined)
             self.assertNotIn("blend_factor", joined)
 
     def test_ttlmap_object_without_token_uses_default_alpha(self):
-        """二选一：有 TTLMap 材质但材质名不带数值 → TTL 段走默认 1.0，透明段不生成。"""
         with tempfile.TemporaryDirectory() as temp_dir:
-            mesh_name = "Body_透明0.6"
+            mesh_name = "Body"
             self._add_object(temp_dir, mesh_name, [("TTLMap_遮罩", "ttl.png")])
             sections, section_name = self._zzmi_sections(temp_dir, [mesh_name])
             _node, transparency_sections = self._run_process_capture(sections, section_name)
@@ -3848,21 +3845,18 @@ class TtlAlphaPerTextureExportTests(unittest.TestCase):
             self.assertNotIn("TTLAlpha0_6", constants)
             self.assertEqual(transparency_sections, {})
 
-    def test_transparency_generated_only_when_no_ttlmap(self):
-        """二选一：物体没有 TTLMap 材质、只有 ``_透明N`` → 只出透明段，TTL 段不写。"""
+    def test_mesh_alpha_without_ttlmap_writes_ttl_without_mask(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             mesh_name = "Body_透明0.6"
             self._add_object(temp_dir, mesh_name, [("DiffuseMap_衣服", "diffuse.png")])
             sections, section_name = self._zzmi_sections(temp_dir, [mesh_name])
             _node, transparency_sections = self._run_process_capture(sections, section_name)
 
-            self.assertEqual(len(transparency_sections), 1)
-            body = "\n".join(next(iter(transparency_sections.values())))
-            self.assertIn("blend_factor[0] = 0.6", body)
-            self.assertNotIn("blend_factor[0] = 1.0", body)
-            joined = _dump_sections(sections)
-            self.assertNotIn("CommandList" + self.BS + "TTL" + self.BS + "Draw", joined)
-            self.assertNotIn("$" + self.BS + "TTL" + self.BS + "alpha", joined)
+            self.assertEqual(transparency_sections, {})
+            block = _inline_block(sections[section_name], mesh_name)
+            self.assertEqual(self._alpha_lines(block), [self._ttl_alpha_line("0.6")])
+            self.assertIn(r"Resource\TTL\TransparencyTex = null", block)
+            self.assertIn(r"run = CommandList\TTL\Draw", block)
 
     def test_two_meshes_in_one_section_take_their_own_tokens(self):
         """同段两个 mesh 各带一张 TTLMap：两块各引用自己的常量，常量两条都在。"""
