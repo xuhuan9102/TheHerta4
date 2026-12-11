@@ -334,10 +334,20 @@ class SSMTNode_PostProcess_ResourceMerge(SSMTNode_PostProcess_Base):
             )
 
         if missing_resources:
-            raise FileNotFoundError(
-                "贴图导出引用失效，保留现有文件并停止资源清理：\n"
-                + "\n".join(missing_resources)
+            # 缺引用文件时只跳过该 ini：不写回、不删重复文件，其它 ini 照常处理。
+            # 直接抛异常会中断整条导出（blueprint/model.py 会把异常包成 RuntimeError 再抛）。
+            print(
+                "[ResourceMerge] WARNING 贴图引用缺失，保留该 ini 并跳过其资源清理: "
+                + str(ini_file)
+                + " -> "
+                + "; ".join(missing_resources)
             )
+            skipped_references = set()
+            for entry in resource_entries:
+                resolved = self._resolve_mod_local_path(mod_export_path, entry["filename"])
+                if resolved is not None:
+                    skipped_references.add(self._normalize_cleanup_path(resolved))
+            return skipped_references
         print(f"[ResourceMerge] 扫描完成: {len(file_hash_to_first_ref)} 个唯一资源, {len(files_to_delete)} 个重复文件待删除")
 
         modified = False

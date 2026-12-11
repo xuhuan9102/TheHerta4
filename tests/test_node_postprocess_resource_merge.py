@@ -1,4 +1,6 @@
 import importlib.util
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -65,7 +67,8 @@ class ResourceMergeTests(unittest.TestCase):
                     node.execute_postprocess(directory)
                 cleanup.assert_not_called()
 
-    def test_missing_reference_stops_cleanup_instead_of_reporting_success(self):
+    def test_missing_reference_warns_and_skips_this_ini(self):
+        """缺源贴图只告警并整份跳过该 ini：不写回、不删重复文件，导出不中断。"""
         node = resource_merge_module.SSMTNode_PostProcess_ResourceMerge()
         with tempfile.TemporaryDirectory() as temp_dir:
             textures = Path(temp_dir, 'Textures')
@@ -77,10 +80,16 @@ class ResourceMergeTests(unittest.TestCase):
                        '[Resource_b]\nfilename = Textures/b.dds\n'
                        '[Resource_neck]\nfilename = Textures/missing.dds\n')
             ini.write_text(content, encoding='utf8')
-            with self.assertRaisesRegex(FileNotFoundError, 'Resource_neck'):
-                node.process_ini_file(str(ini), temp_dir)
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                references = node.process_ini_file(str(ini), temp_dir)
+            output = buffer.getvalue()
+            self.assertIn('WARNING', output)
+            self.assertIn('Resource_neck', output)
             self.assertEqual(ini.read_text(encoding='utf8'), content)
-            self.assertTrue((textures / 'b.dds').is_file())
+            self.assertTrue((textures / 'a.dds').is_file())
+            self.assertTrue((textures / 'b.dds').is_file(), '缺图 ini 内不合并删除重复贴图')
+            self.assertTrue(references, '仍要交回该 ini 的引用集合供孤儿清理')
 
     def test_resource_sections_without_hyphen_are_merged(self):
         """测试无连字符的资源段被合并（相同内容的纹理文件只保留一个）"""
