@@ -20,9 +20,10 @@ def _install_module(name, **attrs):
 
 
 PKG = "_node_postprocess_ui_panel_test_pkg"
-for package_name in (PKG, f"{PKG}.blueprint"):
+for package_name in (PKG, f"{PKG}.blueprint", f"{PKG}.common"):
     package = _install_module(package_name)
     package.__path__ = []
+sys.modules[f"{PKG}.common"].__path__.append(str(Path(__file__).resolve().parents[1] / "common"))
 
 _fake_bpy = types.SimpleNamespace(
     types=types.SimpleNamespace(Operator=object),
@@ -84,9 +85,6 @@ NODE = module.SSMTNode_PostProcess_UIPanel
 
 # 节点会 `from ..common.global_config import GlobalConfig` 取工作空间名；
 # 测试里给一个固定值 "character"，让多 ini 的选表分支可被真实地走到。
-_install_module(f"{PKG}.common").__path__ = []
-
-
 class _FakeGlobalConfig:
     @classmethod
     def get_workspace_name(cls):
@@ -277,6 +275,25 @@ class NodePostprocessUIPanelTests(unittest.TestCase):
         self.assertEqual(result_text.count("[CustomShaderDraw]"), 1)
         self.assertEqual(result_text.count("[CustomShaderFx]"), 1)
         self.assertGreater(result_text.index(marker), result_text.index("[Present]"))
+
+    def test_panel_import_updates_legacy_zone_visibility_mode_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "character.ini"
+            target.write_text(TARGET_INI, encoding="utf-8")
+            node = _make_node(directory)
+            panel = node.parse_sections(
+                "[Present]\n"
+                "    ; 模型区域显示: 点击区域 5 切换编组\n"
+                "    if $ssmtdrag_drag_enabled_A == 1 && $ssmtdrag_modifier_down_A == 1\n"
+                "    endif\n"
+                "    if $ssmtdrag_drag_enabled_A == 1 && $drag_other == 1\n"
+                "    endif\n"
+            )
+            node._apply_panel_to_ini_file(target, panel)
+            result = target.read_text(encoding="utf-8")
+            self.assertIn("if ($ssmtdrag_drag_enabled_A == 1 || $ssmtdrag_drag_enabled_A == 2)"
+                          " && $ssmtdrag_modifier_down_A == 1", result)
+            self.assertIn("if $ssmtdrag_drag_enabled_A == 1 && $drag_other == 1", result)
 
     def test_preserves_namespace_and_comments_before_first_section(self):
         target = (

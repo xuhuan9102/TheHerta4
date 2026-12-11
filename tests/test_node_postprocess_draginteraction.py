@@ -2601,7 +2601,10 @@ class DragNodeEmitTests(unittest.TestCase):
             "store = $ssmtdrag_ui_zone_testns, ResourceDragZoneOut_testns, 0",
             readback,
         )
-        self.assertIn("if $ssmtdrag_drag_enabled_testns != 1 || $ObjectDetectAllowed_testns != 1", readback)
+        self.assertIn(
+            "if ($ssmtdrag_drag_enabled_testns != 1 && $ssmtdrag_drag_enabled_testns != 2)"
+            " || $ObjectDetectAllowed_testns != 1", readback,
+        )
         self.assertLess(readback.index("$ObjectDetectAllowed_testns != 1"), readback.index("store ="))
         self.assertIn("if $ssmtdrag_ui_detected_testns < 0", readback)
         self.assertIn("$ssmtdrag_ui_detected_testns = -1", readback)

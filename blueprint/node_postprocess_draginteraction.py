@@ -16,6 +16,7 @@ from .node_postprocess_base import SSMTNode_PostProcess_Base
 from . import deform_chain
 from .drag_collision import bake_sweep_order, bake_cloth_adjacency, surface_shader_sections
 from .variable_registry import normalize_variable_name
+from ..common.drag_panel_visibility import normalize_zone_visibility_modes
 from ..common.object_prefix_helper import ObjectPrefixHelper, coerce_index
 from ..common.mod_path_compat import (
     find_base_position_resource_name,
@@ -73,7 +74,7 @@ def build_drag_ui_readback(ns, detected_var, zone_var, drag_mode_var=None):
     drag_mode_var = drag_mode_var or f"$ssmtdrag_drag_enabled_{ns}"
     return [
         "\t; --- DRAG UI BRIDGE BEGIN ---",
-        f"\tif {drag_mode_var} != 1 || $ObjectDetectAllowed_{ns} != 1",
+        f"\tif ({drag_mode_var} != 1 && {drag_mode_var} != 2) || $ObjectDetectAllowed_{ns} != 1",
         f"\t\t{detected_var} = -1",
         f"\t\t{zone_var} = -1",
         "\telse",
@@ -1060,7 +1061,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
     )
     feature_panel_link: bpy.props.BoolProperty(
         name="启用面板联动",
-        description="仅在总模式 1 且检测允许时，将命中 ID 和区域回读给面板；其他模式直接清为未命中",
+        description="在模式 1、2 且检测允许时，将命中 ID 和区域回读给面板；其他模式清为未命中",
         default=True,
     )
     shapekey_drive_move_sensitivity: bpy.props.FloatProperty(
@@ -1958,7 +1959,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         the model-drag binding marker avoids touching other drag modules in the same
         tail while making the UI read the same globals that this node declares.
         """
-        text = str(tail_content or "")
+        text = normalize_zone_visibility_modes(str(tail_content or ""))
         marker = "; --- MODEL DRAG BINDING BEGIN ---"
         marker_index = text.find(marker)
         if marker_index < 0:

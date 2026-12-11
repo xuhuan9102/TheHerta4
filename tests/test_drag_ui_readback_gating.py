@@ -17,10 +17,13 @@ def generated_ui_bridge():
     return IniTrace(text)
 
 
-@pytest.mark.parametrize('allowed', [0, 2])
-def test_ui_bridge_does_not_read_when_detection_is_disabled(allowed):
+@pytest.mark.parametrize('mode,allowed', [(1, 0), (2, 0), (0, 1), (3, 1)])
+def test_ui_bridge_does_not_read_when_detection_is_disabled(mode, allowed):
     trace = generated_ui_bridge()
     trace.values['$ObjectDetectAllowed_testns'] = allowed
+    trace.values['$ssmtdrag_drag_enabled_testns'] = mode
+    trace.values['$ssmtdrag_ui_detected_testns'] = 12
+    trace.values['$ssmtdrag_ui_zone_testns'] = 3
     trace.readbacks = {'ResourceDragPinnedDetectID_testns': 12,
                        'ResourceDragZoneOut_testns': 3}
     trace.run('CommandListDragUIReadback_testns')
@@ -31,16 +34,55 @@ def test_ui_bridge_does_not_read_when_detection_is_disabled(allowed):
 
 @pytest.mark.parametrize('detected,zone,expected', [(12, 3, (12, 3)), (-1, 3, (-1, -1)),
                                                   (0, 0, (0, 0))])
-def test_enabled_bridge_keeps_read_order_and_failure_semantics(detected, zone, expected):
+@pytest.mark.parametrize('mode', [1, 2])
+def test_enabled_bridge_keeps_read_order_and_failure_semantics(detected, zone, expected, mode):
     trace = generated_ui_bridge()
     trace.values['$ObjectDetectAllowed_testns'] = 1
-    trace.values['$ssmtdrag_drag_enabled_testns'] = 1
+    trace.values['$ssmtdrag_drag_enabled_testns'] = mode
     trace.readbacks = {'ResourceDragPinnedDetectID_testns': detected,
                        'ResourceDragZoneOut_testns': zone}
     trace.run('CommandListDragUIReadback_testns')
     assert [item[1] for item in trace.stores] == ['ResourceDragPinnedDetectID_testns',
                                                'ResourceDragZoneOut_testns']
     assert (trace.values['$ssmtdrag_ui_detected_testns'], trace.values['$ssmtdrag_ui_zone_testns']) == expected
+
+
+@pytest.mark.parametrize('mode,zone,movement,expected', [
+    (0, 5, 0, 0), (1, 5, 0, 1), (2, 5, 0, 1), (3, 5, 0, 0), (2, 4, 0, 0), (2, 5, 20, 0),
+])
+def test_legacy_zone_panel_opens_in_both_modes_on_click(mode, zone, movement, expected):
+    node = _make_node(_load_drag_module())
+    tail = """[Present]
+; 模型区域显示: 点击区域 5 切换编组
+if $ssmtdrag_drag_enabled_testns == 1 && $ssmtdrag_modifier_down_testns == 1 && $held == 1 && $ssmtdrag_ui_zone_testns == 5
+    if $down == 0
+        $down = 1
+        $origin = $mouse
+    endif
+else
+    if $down == 1 && ($mouse - $origin) * ($mouse - $origin) < 256
+        $panel = 1 - $panel
+    endif
+    $down = 0
+endif
+if $ssmtdrag_drag_enabled_testns == 1
+    $mode_one_only = 1
+endif
+"""
+    trace = generated_ui_bridge()
+    normalized = node._normalize_ui_drag_references(tail, 'testns')
+    assert normalized == node._normalize_ui_drag_references(normalized, 'testns')
+    trace.sections['ZonePanel'] = normalized.splitlines()[1:]
+    trace.values.update({'$ssmtdrag_drag_enabled_testns': mode, '$ObjectDetectAllowed_testns': 1,
+                         '$ssmtdrag_modifier_down_testns': 1, '$held': 1})
+    trace.readbacks = {'ResourceDragPinnedDetectID_testns': 0, 'ResourceDragZoneOut_testns': zone}
+    trace.run('CommandListDragUIReadback_testns')
+    trace.run('ZonePanel')
+    assert trace.values['$panel'] == 0
+    trace.values.update({'$mouse': movement, '$held': 0})
+    trace.run('ZonePanel')
+    assert trace.values['$panel'] == expected
+    assert trace.values['$mode_one_only'] == (mode == 1)
 
 
 def test_parameter_changes_still_schedule_gpu_push_with_ui_detection_off():
@@ -61,14 +103,6 @@ def test_parameter_changes_still_schedule_gpu_push_with_ui_detection_off():
     assert trace.values['x81'] == 0.75
     assert trace.values['x90'] == 2
     assert any(row[1] == 'dispatch' for row in trace.work)
-
-
-def test_mode_two_never_reads_ui_even_with_alt_detection_allowed():
-    trace = generated_ui_bridge()
-    trace.values.update({'$ObjectDetectAllowed_testns': 1, '$ssmtdrag_drag_enabled_testns': 2})
-    trace.run('CommandListDragUIReadback_testns')
-    assert trace.stores == []
-    assert trace.values['$ssmtdrag_ui_detected_testns'] == -1
 
 
 def parameter_trace():

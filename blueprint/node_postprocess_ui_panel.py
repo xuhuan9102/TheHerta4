@@ -9,6 +9,7 @@ import zipfile
 from collections import OrderedDict
 
 from .node_postprocess_base import SSMTNode_PostProcess_Base
+from ..common.drag_panel_visibility import normalize_zone_visibility_modes
 
 
 class SSMT_OT_RefreshUIPanelExportSection(bpy.types.Operator):
@@ -609,7 +610,7 @@ class SSMTNode_PostProcess_UIPanel(SSMTNode_PostProcess_Base):
             content_parts.append(preserved_tail.rstrip())
 
         if new_block:
-            content_parts.append("\n".join(new_block).rstrip())
+            content_parts.append(normalize_zone_visibility_modes("\n".join(new_block)).rstrip())
 
         final_text = "\n\n".join(content_parts)
         if final_text:
