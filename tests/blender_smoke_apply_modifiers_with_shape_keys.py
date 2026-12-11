@@ -150,6 +150,21 @@ def case_single_object():
           "deltas=%r" % (deltas,))
 
 
+def case_edited_basis_with_collision():
+    reset_scene()
+    rope = make_object("Rope", 2)
+    for key in rope.data.shape_keys.key_blocks:
+        for point in key.data:
+            point.co.x += 5.0
+    rope.modifiers.new(name="Collision", type='COLLISION')
+
+    result, error = apply_shapekey_modifiers(rope)
+    check("edited_basis_applies", result == (True, None), error)
+    check("edited_basis_survives", abs(mean_x(rope) - 5.5) < TOL, mean_x(rope))
+    check("edited_basis_deltas", deltas_ok(key_deltas(rope), expect_deltas("Rope", 2)),
+          key_deltas(rope))
+
+
 def case_extra_selected_object_survives():
     """回归：函数只该动目标物体。
 
@@ -253,6 +268,7 @@ def case_selection_restored():
 
 def main():
     case_single_object()
+    case_edited_basis_with_collision()
     case_extra_selected_object_survives()
     case_shape_key_limits_ignored()
     case_sequence_of_objects()

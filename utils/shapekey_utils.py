@@ -650,7 +650,14 @@ class ShapeKeyUtils:
 
         # Handle base shape in "originalObject"
         print("applyModifierForObjectWithShapeKeys: Applying base shape key")
+        # A Basis edited independently of the mesh is the reference for every key.
+        # Removing the key blocks without applying a mix exposes the raw mesh.
+        basis = cls.get_basis_shape_key_block(originalObject)
+        basis_coords = numpy.empty(len(basis.data) * 3, dtype=numpy.float32)
+        basis.data.foreach_get("co", basis_coords)
         cls.remove_shape_keys(originalObject, all=True)
+        originalObject.data.vertices.foreach_set("co", basis_coords)
+        originalObject.data.update()
         for modifierName in selectedModifiers:
             bpy.ops.object.modifier_apply(modifier=modifierName)
         vertCount = len(originalObject.data.vertices)

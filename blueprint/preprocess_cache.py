@@ -442,6 +442,8 @@ class PreProcessCache:
             cls._hash_rna_properties(hasher, modifier)
 
         if obj.type == 'MESH' and obj.data and obj.data.shape_keys:
+            if any(modifier.show_viewport for modifier in obj.modifiers):
+                hasher.update(b"modifier-reference-shape-v1")
             key_blocks = obj.data.shape_keys.key_blocks
             hasher.update(struct.pack('<I', len(key_blocks)))
             for kb in key_blocks:
