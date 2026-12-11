@@ -226,14 +226,15 @@ class SSMTNode_PostProcess_ResourceMerge(SSMTNode_PostProcess_Base):
         try:
             from ..common.texture_export_plan import TextureExportPlan
 
-            if TextureExportPlan.enabled() and TextureExportPlan.has_pending():
+            if TextureExportPlan.enabled():
                 plan_stats = TextureExportPlan.finalize(mod_export_path)
                 print(
                     "[ResourceMerge] 贴图计划落盘完成: "
                     + " ".join(f"{key}={value}" for key, value in plan_stats.items())
                 )
-        except Exception as exc:
-            print(f"[ResourceMerge] 贴图计划落盘失败（继续原有去重）: {exc}")
+        except ImportError:
+            # Older/cropped installations can run without the optional planner.
+            pass
 
         ini_files = glob.glob(os.path.join(mod_export_path, "*.ini"))
         print(f"[ResourceMerge] 找到 {len(ini_files)} 个ini文件: {ini_files}")
@@ -269,6 +270,7 @@ class SSMTNode_PostProcess_ResourceMerge(SSMTNode_PostProcess_Base):
         file_hash_to_first_ref = {}
         files_to_delete: dict[str, str] = {}
         pixel_primary_filename = {}
+        missing_resources = []
 
         for entry in resource_entries:
             section_name = entry["section"]
@@ -284,7 +286,7 @@ class SSMTNode_PostProcess_ResourceMerge(SSMTNode_PostProcess_Base):
             entry["file_path"] = file_path
             entry["_norm_path"] = os.path.normcase(os.path.realpath(file_path))
             if not os.path.isfile(file_path):
-                print(f"[ResourceMerge] 跳过 {section_name}: 文件不存在 {file_path}")
+                missing_resources.append(f"{section_name}: {filename}")
                 continue
 
             if self._is_plan_managed(file_path):
@@ -331,6 +333,11 @@ class SSMTNode_PostProcess_ResourceMerge(SSMTNode_PostProcess_Base):
                 pixel_primary_filename,
             )
 
+        if missing_resources:
+            raise FileNotFoundError(
+                "贴图导出引用失效，保留现有文件并停止资源清理：\n"
+                + "\n".join(missing_resources)
+            )
         print(f"[ResourceMerge] 扫描完成: {len(file_hash_to_first_ref)} 个唯一资源, {len(files_to_delete)} 个重复文件待删除")
 
         modified = False

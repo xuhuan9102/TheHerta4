@@ -163,6 +163,7 @@ class TextureExportPlan(object):
     _similarity_reps = {}
     _by_target = {}
     _pending_renames = {}
+    _ini_aliases = {}
     _stats = {}
     #: 计划管理的落盘路径缓存（资源合并据此跳过二次去重；无效时置 None）
     _managed_paths_cache = None
@@ -257,6 +258,7 @@ class TextureExportPlan(object):
         cls._similarity_reps = {}
         cls._by_target = {}
         cls._pending_renames = {}
+        cls._ini_aliases = {}
         cls._managed_paths_cache = None
         cls._stats = {
             "registered": 0,
@@ -620,6 +622,44 @@ class TextureExportPlan(object):
         """把复用关系记到代表项上（drop 时级联），并登记源索引。"""
         cls._by_source[source_key] = representative.entry_id
 
+    @classmethod
+    def register_ini_alias(cls, original_filename, final_filename):
+        """Retarget Slot INI sections that were emitted before texture planning.
+
+        Unlike material and Hash callers, Slot backends already wrote their
+        preferred name. Keep the mapping until finalize, including conversion
+        fallback renames, instead of copying a second identical texture.
+        """
+        original = texture_dedup.normalize_relative_filename(original_filename)
+        final = texture_dedup.normalize_relative_filename(final_filename)
+        if not original or not final or original == final:
+            return
+        previous = cls._ini_aliases.get(original)
+        if previous is not None and texture_dedup.normalize_relative_filename(previous) != final:
+            raise ValueError(f'Conflicting texture export targets for {original_filename}')
+        cls._ini_aliases[original] = final_filename
+
+    @classmethod
+    def _rewrite_planned_ini_filenames(cls, mod_export_path):
+        mapping = dict(cls._ini_aliases)
+        mapping.update({texture_dedup.normalize_relative_filename(k): v
+                        for k, v in cls._pending_renames.items()})
+        for original in list(mapping):
+            seen = {original}
+            target = mapping[original]
+            while texture_dedup.normalize_relative_filename(target) in mapping:
+                key = texture_dedup.normalize_relative_filename(target)
+                if key in seen:
+                    raise ValueError(f'Cyclic texture export alias: {original}')
+                seen.add(key)
+                target = mapping[key]
+            mapping[original] = target
+        if mapping and mod_export_path:
+            cls._stats['renamed'] += texture_dedup.rewrite_ini_filenames(mod_export_path, mapping)
+        cls._pending_renames = {}
+        # Keep aliases: a second backend can emit an INI after the first finalize.
+        cls._ini_aliases = mapping
+
     @staticmethod
     def _same_dedup_group(entry, dedup_group):
         """两个计划项是否属于同一个材质切换组（同组不同档是刻意变体，不合并）。"""
@@ -675,6 +715,7 @@ class TextureExportPlan(object):
             if entry.reuse_of is None and not entry.dropped and not entry.materialized
         ]
         if not pending:
+            cls._rewrite_planned_ini_filenames(mod_export_path)
             return cls.stats()
 
         total = len(pending)
@@ -688,18 +729,14 @@ class TextureExportPlan(object):
             try:
                 cls._materialize_entry(entry, target_analysis.get(entry.entry_id))
             except Exception as exc:
-                print(f"[贴图计划] 落盘失败 {entry.preferred_filename}: {exc}")
+                # Keep this entry pending so a retry can actually materialize it.
+                # Continuing used to produce dangling INI filenames and success logs.
+                raise RuntimeError(f"贴图落盘失败 {entry.preferred_filename}: {exc}") from exc
             entry.materialized = True
             done += 1
             _report_progress(done, total)
 
-        if cls._pending_renames and mod_export_path:
-            replaced = texture_dedup.rewrite_ini_filenames(
-                mod_export_path, cls._pending_renames
-            )
-            cls._stats["renamed"] += replaced
-            _debug(f"回退改名后重写 ini filename {replaced} 行")
-            cls._pending_renames = {}
+        cls._rewrite_planned_ini_filenames(mod_export_path)
 
         _debug(
             "finalize 完成: "

@@ -62,6 +62,50 @@ def _pixels(color=(16, 32, 48, 255), size=(8, 8)):
 
 
 class TextureExportPlanTests(unittest.TestCase):
+    def test_failed_copy_stays_pending_and_can_be_retried(self):
+        self._configure()
+        source = self._source('retry.dds', b'texture')
+        self._registered(source, 'retry.dds')
+        with mock.patch.object(TextureExportPlan, '_materialize_entry', side_effect=OSError('disk unavailable')):
+            with self.assertRaisesRegex(RuntimeError, 'retry.dds'):
+                TextureExportPlan.finalize(self.tmp)
+        self.assertTrue(TextureExportPlan.has_pending())
+        TextureExportPlan.finalize(self.tmp)
+        self.assertEqual(Path(self.textures, 'retry.dds').read_bytes(), b'texture')
+
+    def test_slot_aliases_follow_md5_reuse_in_existing_ini(self):
+        self._configure()
+        first = self._source('lod1.dds', b'identical texture')
+        second = self._source('lod0.dds', b'identical texture')
+        self.assertEqual(self._registered(first, 'lod1.dds'), 'lod1.dds')
+        final = self._registered(second, 'lod0.dds')
+        TextureExportPlan.register_ini_alias('Textures/lod0.dds', 'Textures/' + final)
+        ini = Path(self.tmp, 'mod.ini')
+        ini.write_text('[Resource_body]\nfilename = Textures\\lod0.dds\n', encoding='utf8')
+        TextureExportPlan.finalize(self.tmp)
+        self.assertIn('Textures/lod1.dds', ini.read_text(encoding='utf8'))
+        self.assertTrue(Path(self.textures, 'lod1.dds').is_file())
+        self.assertFalse(Path(self.textures, 'lod0.dds').exists())
+        # A late backend must still resolve aliases after all copies completed.
+        ini.write_text('[Resource_body]\nfilename = Textures/lod0.dds\n', encoding='utf8')
+        TextureExportPlan.finalize(self.tmp)
+        self.assertIn('Textures/lod1.dds', ini.read_text(encoding='utf8'))
+
+    def test_slot_alias_follows_conversion_fallback_rename(self):
+        self._configure()
+        TextureExportPlan.register_ini_alias('Textures/old.dds', 'Textures/new.dds')
+        TextureExportPlan._pending_renames['Textures/new.dds'] = 'Textures/new.png'
+        ini = Path(self.tmp, 'mod.ini')
+        ini.write_text('[Resource_body]\nfilename = Textures/old.dds\n', encoding='utf8')
+        TextureExportPlan.finalize(self.tmp)
+        self.assertIn('Textures/new.png', ini.read_text(encoding='utf8'))
+
+    def test_conflicting_slot_alias_is_reported(self):
+        self._configure()
+        TextureExportPlan.register_ini_alias('Textures/a.dds', 'Textures/b.dds')
+        with self.assertRaises(ValueError):
+            TextureExportPlan.register_ini_alias('Textures/a.dds', 'Textures/c.dds')
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="texture_plan_")
         self.textures = os.path.join(self.tmp, "Textures")

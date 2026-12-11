@@ -4,6 +4,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -44,6 +45,42 @@ spec.loader.exec_module(resource_merge_module)
 
 class ResourceMergeTests(unittest.TestCase):
     """测试资源合并后处理：合并内容相同的资源段并清理冗余文件"""
+
+    def test_finalization_runs_even_without_pending_copies_and_errors_propagate(self):
+        node = resource_merge_module.SSMTNode_PostProcess_ResourceMerge()
+        plan = types.SimpleNamespace(enabled=lambda: True, has_pending=lambda: False,
+                                     finalize=mock.Mock(return_value={}))
+        package = types.ModuleType(f'{PKG}.common')
+        package.__path__ = []
+        module = types.ModuleType(f'{PKG}.common.texture_export_plan')
+        module.TextureExportPlan = plan
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(sys.modules, {
+            f'{PKG}.common': package, f'{PKG}.common.texture_export_plan': module,
+        }):
+            node.execute_postprocess(directory)
+            plan.finalize.assert_called_once_with(directory)
+            plan.finalize.side_effect = ValueError('conflicting alias')
+            with mock.patch.object(node, 'process_ini_file') as cleanup:
+                with self.assertRaisesRegex(ValueError, 'conflicting alias'):
+                    node.execute_postprocess(directory)
+                cleanup.assert_not_called()
+
+    def test_missing_reference_stops_cleanup_instead_of_reporting_success(self):
+        node = resource_merge_module.SSMTNode_PostProcess_ResourceMerge()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            textures = Path(temp_dir, 'Textures')
+            textures.mkdir()
+            (textures / 'a.dds').write_bytes(b'same')
+            (textures / 'b.dds').write_bytes(b'same')
+            ini = Path(temp_dir, 'mod.ini')
+            content = ('[Resource_a]\nfilename = Textures/a.dds\n'
+                       '[Resource_b]\nfilename = Textures/b.dds\n'
+                       '[Resource_neck]\nfilename = Textures/missing.dds\n')
+            ini.write_text(content, encoding='utf8')
+            with self.assertRaisesRegex(FileNotFoundError, 'Resource_neck'):
+                node.process_ini_file(str(ini), temp_dir)
+            self.assertEqual(ini.read_text(encoding='utf8'), content)
+            self.assertTrue((textures / 'b.dds').is_file())
 
     def test_resource_sections_without_hyphen_are_merged(self):
         """测试无连字符的资源段被合并（相同内容的纹理文件只保留一个）"""

@@ -3521,6 +3521,62 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
             return ""
 
     @staticmethod
+    def _strip_efmi_material_snapshots(lines):
+        # These small blocks own only snapshots/restores, never user draw logic.
+        kept = []
+        inside = False
+        for line in lines:
+            marker = str(line).strip()
+            if marker == '; EFMI material snapshot begin':
+                inside = True
+            elif marker == '; EFMI material snapshot end':
+                inside = False
+            elif not inside:
+                kept.append(line)
+        lines[:] = kept
+
+    @staticmethod
+    def _efmi_rabbit_material_snapshot(section_name, mesh_name, all_sections):
+        # Preserve both the semantic aliases and their real shader slots. Restoring
+        # just aliases leaves t70-t72 pointing at the last custom mesh's textures.
+        bindings = list(fx_namespace.efmi_texture_slots('RabbitFx').values())
+        bindings += ['ps-t70', 'ps-t71', 'ps-t72']
+        key = hashlib.sha1(f'{section_name}:{mesh_name}'.encode('utf8')).hexdigest()[:16]
+        before = ['; EFMI material snapshot begin']
+        after = ['; EFMI material snapshot begin']
+        for index, binding in enumerate(bindings):
+            resource = f'ResourceEFMIMaterialSaved_{key}_{index}'
+            all_sections.setdefault(f'[{resource}]', [])
+            before.append(f'{resource} = ref {binding}')
+            after.append(f'{binding} = ref {resource}')
+        before.append('; EFMI material snapshot end')
+        after.append('; EFMI material snapshot end')
+        return before, after
+
+    @staticmethod
+    def _efmi_material_restore_index(lines, mesh_start_index):
+        # Stay inside the condition containing the mesh anchor. Inserting after
+        # an outer endif would restore an uninitialized/stale snapshot when the
+        # entire mesh is disabled. Close only conditions opened after the anchor.
+        depth = 0
+        restore_at = -1
+        for index in range(mesh_start_index + 1, len(lines)):
+            line = str(lines[index]).strip()
+            if '[mesh:' in line:
+                break
+            if depth == 0 and (line == 'endif' or line == 'else' or line.startswith('else if ')):
+                break
+            if line.startswith('if ') or line.startswith('if('):
+                depth += 1
+            elif line == 'endif':
+                depth -= 1
+                if restore_at != -1:
+                    restore_at = index + 1
+            elif line.startswith(('drawindexed', 'run =', 'run=')):
+                restore_at = index + 1
+        return restore_at
+
+    @staticmethod
     def _strip_efmi_glow_blocks(lines):
         """重导时只摘掉自己的标记块，不碰 TTL/材质参数。"""
         kept = []
@@ -3770,16 +3826,24 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
 
         if is_efmi:
             self._strip_efmi_glow_blocks(lines)
+            self._strip_efmi_material_snapshots(lines)
 
         ini_mapping = self.build_mapping_for_section(lines)
-        ttl_aliases = {}
+        semantic_aliases = {}
         if efmi_slot_namespace == "EFMITTL" or (
             is_efmi and any(param.casefold() in _EFMITTL_SLOT_ROLES for param in ini_mapping)
         ):
-            ttl_aliases = {
+            semantic_aliases = {
                 role.casefold(): param for role, param in fx_namespace.EFMITTL_TEXTURE_SLOTS.items()
             }
             for role, param in fx_namespace.EFMITTL_TEXTURE_SLOTS.items():
+                ini_mapping.setdefault(param, role)
+        elif efmi_slot_namespace == "RabbitFx":
+            # Workspace metadata describes capture-time native slots, not a
+            # universal per-pass binding. Honor the explicitly selected runtime.
+            slots = fx_namespace.efmi_texture_slots('RabbitFx')
+            semantic_aliases = {role.casefold(): param for role, param in slots.items()}
+            for role, param in slots.items():
                 ini_mapping.setdefault(param, role)
         material_candidate_filter = lambda candidate: self._object_has_matching_materials(candidate, ini_mapping)
         preserved_ps_slots = set()
@@ -3832,8 +3896,8 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
                 texture_type = str(slot_info.get("mark_name", "") or "").strip()
                 if not texture_type or texture_type == "FXMap":
                     continue
-                param_name = ttl_aliases.get(texture_type.casefold(), param_name)
-                if ttl_aliases and param_name.lower() in generated_ps_slots:
+                param_name = semantic_aliases.get(texture_type.casefold(), param_name)
+                if semantic_aliases and param_name.lower() in generated_ps_slots:
                     continue
                 if not diffuse_workspace_slot and texture_type == "DiffuseMap":
                     diffuse_workspace_slot = str(param_name or "").strip().lower()
@@ -3876,9 +3940,9 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
             # 段里真正出现过哪几套 FX 命名空间（决定要不要补 SetTextures，
             # 以及补哪一套的——各运行时的 SetTextures 不是同一个命令列表）。
             fx_profiles_in_section = []
-            if is_pst_style or is_zzmi_style or is_fx_style or ttl_aliases:
+            if is_pst_style or is_zzmi_style or is_fx_style or semantic_aliases:
                 for source_param, texture_type in ini_mapping.items():
-                    param_name = ttl_aliases.get(texture_type.casefold(), source_param)
+                    param_name = semantic_aliases.get(texture_type.casefold(), source_param)
                     is_ttl_param = param_name.casefold() in _EFMITTL_SLOT_ROLES
                     is_zzmi_param = param_name.lower().startswith("resource\\zzmi\\")
                     fx_param_profile = _fx_profile_for_param(param_name)
@@ -3915,7 +3979,7 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
             slot_materials = self._collect_ps_texture_slot_materials(obj)
             for param_name, slot_info in slot_materials.items():
                 texture_type = slot_info["texture_type"]
-                param_name = ttl_aliases.get(texture_type.casefold(), param_name)
+                param_name = semantic_aliases.get(texture_type.casefold(), param_name)
                 if param_name.lower() in generated_ps_slots:
                     continue
                 matching_materials = list(slot_info["materials"].values())
@@ -4054,15 +4118,30 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
             for fx_param_profile in fx_profiles_in_section:
                 if fx_param_profile.set_textures_line:
                     new_lines_for_this_mesh.append(fx_param_profile.set_textures_line)
-            if ttl_aliases and any(
+            if efmi_slot_namespace != "RabbitFx" and semantic_aliases and any(
                 line.partition("=")[0].strip().casefold() in _EFMITTL_SLOT_ROLES
                 for line in new_lines_for_this_mesh
             ):
                 new_lines_for_this_mesh.append(fx_namespace.EFMITTL_SET_TEXTURES)
+            rabbit_restore = []
+            if efmi_slot_namespace == "RabbitFx" and any(
+                line.partition('=')[0].strip().casefold() in {
+                    param.casefold() for param in semantic_aliases.values()
+                } for line in new_lines_for_this_mesh
+            ):
+                command = r'run = CommandList\RabbitFx\SetTextures'
+                if not any(line.casefold() == command.casefold() for line in new_lines_for_this_mesh):
+                    new_lines_for_this_mesh.append(command)
+                # TTL owns its draw and replaces these bindings in its own pass.
+                if not self.find_matching_materials(obj, 'TTLMap'):
+                    snapshot, rabbit_restore = self._efmi_rabbit_material_snapshot(
+                        section_name, mesh_name, all_sections
+                    )
+                    new_lines_for_this_mesh[:0] = snapshot
             new_lines_for_this_mesh.extend(fxmap_lines)
             new_lines_for_this_mesh.extend(ntemifx_lines)
             lines[insert_index + 1:insert_index + 1] = new_lines_for_this_mesh
-            reset_lines = []
+            reset_lines = list(rabbit_restore)
             if generated_glowmap and not efmi_native_glow:
                 reset_lines.append(f"{glow_alias} = ref null")
                 if fx_profile.reset_neutralises_variables:
@@ -4076,8 +4155,11 @@ class SSMTNode_PostProcess_MaterialBase(SSMTNode_PostProcess_Base):
             if reset_lines:
                 # HI3FX 的 Run 不复位变量，必须用 Reset（它自己会 null 别名 + Clean），
                 # 否则 $brightness 会一直停在 0，后续绘制全黑。
-                reset_lines.append(fx_profile.reset_line or fx_profile.run_line)
-                reset_insert_idx = self._find_mesh_block_reset_insert_index(lines, insert_index)
+                if generated_glowmap or generated_fxmap or generated_ttlmap:
+                    reset_lines.append(fx_profile.reset_line or fx_profile.run_line)
+                reset_insert_idx = (self._efmi_material_restore_index(lines, insert_index)
+                                    if rabbit_restore else
+                                    self._find_mesh_block_reset_insert_index(lines, insert_index))
                 if reset_insert_idx != -1:
                     lines[reset_insert_idx:reset_insert_idx] = reset_lines
         # ZZMI 和 APMI 共用 TTL Draw 协议，EFMI 使用 EFMITTL。
