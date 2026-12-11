@@ -223,6 +223,12 @@ DRAG_OBJVIS_LINE_RE = re.compile(r'^\s*\$ssmtdrag_objvis_[\w]*\s*=\s*1\s*$')
 
 # 导出的着色器在 ini 中的引用路径（mod 根 → res/drag_interaction/）
 RES_SHADER_DIR = "res/drag_interaction"
+BONE_DRAW_DETECT_INPUTS = (
+    ("VB0", "vb0"),
+    ("RT", "o0"),
+    ("View", "vs-cb0"),
+    ("Object", "vs-cb1"),
+)
 
 
 # ===== t33 explosion guard（爆炸守卫，生成器侧同源注入）=========================
@@ -2384,6 +2390,12 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         if cls._part_is_prefix_only(part, mask_base):
             return int(part.get("vertex_base", 0) or 0)
         return mask_base
+
+    @classmethod
+    def _part_supports_detection(cls, comp, part):
+        # The projection solve needs four distinct samples. Placeholder geometry
+        # must not consume a calibration or contribute a hit.
+        return part["index_count"] >= 4 and not cls._part_is_prefix_only(part, comp.get("vertex_base", 0))
 
     @classmethod
     def _assert_component_base_alignment(cls, comp):
@@ -5213,6 +5225,21 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             self._emit_jiggle_section(sections, comp, ns)
             self._emit_pin_component_section(sections, comp, ns)
 
+        # Secondary passes can use a different camera while drawing the same skinned mesh.
+        # A larger participating target supersedes hits accumulated in the smaller view.
+        sections[f"[CommandListDragClearViewHits_{ns}]"] = [
+            f"clear = ResourceDragDetectID_{ns} -1.0",
+            *(f"clear = ResourceDragComponentDetect_{comp['comp_name']}_{ns} -1.0"
+              for comp in components),
+        ]
+        const_lines = sections.setdefault("[Constants]", [])
+        for declaration in (
+            f"global $ssmtdrag_detect_view_frame_{ns} = -1",
+            f"global $ssmtdrag_detect_view_area_{ns} = 0",
+        ):
+            if declaration not in const_lines:
+                const_lines.append(declaration)
+
         # ---- 全局 Pin / UpdateScreenJiggle / CommandList 段 ----
         self._emit_pin_detected_section(sections, ns)
         # 共享段恒发（手部/光标/预览消费共享屏幕状态），随后为每个组件各发一份独立段：
@@ -5528,7 +5555,9 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         if sec not in sections:
             sections[sec] = self._detect_section_lines(comp, ns, None)
         # 每个部件额外生成一个限定范围的变体段；基座段保留旧默认（遍历全部件）。
-        for p_idx in range(len(comp["parts"])):
+        for p_idx, part in enumerate(comp["parts"]):
+            if not self._part_supports_detection(comp, part):
+                continue
             part_sec = f"[CustomShaderDragDetect{cn}P{p_idx}_{ns}]"
             if part_sec not in sections:
                 sections[part_sec] = self._detect_section_lines(comp, ns, p_idx)
@@ -5539,6 +5568,8 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         cn = comp["comp_name"]
         const_lines = sections.setdefault("[Constants]", [])
         for p_idx, part in enumerate(comp["parts"]):
+            if not self._part_supports_detection(comp, part):
+                continue
             part_tag = f"{cn}P{p_idx}"
             bake_sec = f"[CustomShaderDragBake{part_tag}_{ns}]"
             if bake_sec in sections:
@@ -5547,7 +5578,8 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             vertex_base = int(
                 part.get("vertex_base", comp.get("vertex_base", 0)) or 0
             )
-            step = part["index_count"] // 8
+            index_count = part["index_count"]
+            step = max(1, index_count // 8)
             ib_first_index = part["ib_first_index"]
             # R5 段合并（phase2/n1 §7.2 + t6 §4.3）：8 个 Sample{i} 段合并为 1 个
             # 参数化 sample 段，bake 段内 8 次 run。三个迭代变量必须声明为
@@ -5573,9 +5605,10 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             ]
             # 8 次参数化 run：i 递增后由 sample 段经 off = base + i*step 推导
             # draw 起始索引（drawindexed 第二参 == y26 == off 同步约束，t6 §4.4）
-            for i in range(8):
+            sample_count = min(8, index_count)
+            for i in range(sample_count):
                 lines.append(f"run = {sample_target}")
-                if i < 7:
+                if i + 1 < sample_count:
                     lines.append(f"{i_var} = {i_var} + 1")
             sections[bake_sec] = lines
             sections[f"[{sample_target}]"] = [
@@ -5584,6 +5617,9 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 f"ps = {RES_SHADER_DIR}/rzm_gs_probe.hlsl",
                 "topology = point_list",
                 f"o0 = set_viewport no_view_cache ResourceDragBakeRT_{ns}",
+                "cull = none",
+                "scissor_enable = false",
+                "depth_enable = false",
                 # [t148] 探针精确写入：透明 pass 的 alpha 混合会污染校准 RT
                 "blend = ADD ONE ZERO",
                 "alpha = ADD ONE ZERO",
@@ -6680,11 +6716,13 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             sections.setdefault(f"[ResourceDragSavedVB{slot}_{cn}_{ns}]", [])
         sections.setdefault(f"[ResourceDragLastSourceVB0_{cn}_{ns}]", [])
         part_tag = f"{cn}P{p_idx}_{ns}"
-        sections.setdefault(f"[ResourceDragLastDetectVB0_{part_tag}]", [])
-        declaration = f"global $ssmtdrag_last_detect_{part_tag} = -1"
-        constants = sections.setdefault("[Constants]", [])
-        if declaration not in constants:
-            constants.append(declaration)
+        if self._part_supports_detection(comp, comp["parts"][p_idx]):
+            for label, _ in BONE_DRAW_DETECT_INPUTS:
+                sections.setdefault(f"[ResourceDragLastDetect{label}_{part_tag}]", [])
+            declaration = f"global $ssmtdrag_last_detect_{part_tag} = -1"
+            constants = sections.setdefault("[Constants]", [])
+            if declaration not in constants:
+                constants.append(declaration)
         draw = lines[index]
         indent = draw[:len(draw) - len(draw.lstrip())]
         before = self._build_hook_block(comp, p_idx, ns, bone_draw=inputs)
@@ -6781,24 +6819,38 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 "\tendif",
             ])
         lines.append(f"\t$ssmtdrag_drawn_{ns} = 1")
-        if include_detect:
+        if include_detect and self._part_supports_detection(comp, comp["parts"][p_idx]):
             gate = f"\tif {drag_mode_var} >= 1 && $ObjectDetectAllowed_{ns} == 1 && {input_ready}"
-            next_detect = []
+            commands = [f"run = CustomShaderDragBake{part_tag}_{ns}",
+                        f"run = CustomShaderDragDetect{part_tag}_{ns}"]
             if bone_draw is not None:
                 last_frame = f"$ssmtdrag_last_detect_{part_tag}_{ns}"
-                last_source = f"ResourceDragLastDetectVB0_{part_tag}_{ns}"
-                gate += f" && (frame_number != {last_frame} || @vb0 !== @{last_source})"
-                next_detect = [
-                    f"\t\t{last_frame} = frame_number",
-                    f"\t\t{last_source} = ref vb0",
+                view_frame = f"$ssmtdrag_detect_view_frame_{ns}"
+                view_area = f"$ssmtdrag_detect_view_area_{ns}"
+                inputs = {f"ResourceDragLastDetect{label}_{part_tag}_{ns}": source
+                          for label, source in BONE_DRAW_DETECT_INPUTS}
+                # Multiple views can reuse the same skinned VB0 in one frame.
+                conditions = [f"frame_number != {last_frame}",
+                              *(f"@{source} !== @{resource}" for resource, source in inputs.items())]
+                gate += " && (" + " || ".join(conditions) + ")"
+                commands = [
+                    "local $drag_view_area = o0->width * o0->height",
+                    f"if {view_frame} != frame_number || $drag_view_area >= {view_area}",
+                    f"\tif {view_frame} == frame_number && $drag_view_area > {view_area}",
+                    f"\t\trun = CommandListDragClearViewHits_{ns}",
+                    "\tendif",
+                    f"\t{view_frame} = frame_number",
+                    f"\t{view_area} = $drag_view_area",
+                    f"\t{last_frame} = frame_number",
+                    *(f"\t{resource} = ref {source}" for resource, source in inputs.items()),
+                    *(f"\t{line}" for line in commands),
+                    "endif",
                 ]
             lines.extend([
                 # 悬停检测不要求 Alt（与实机验证过的可用配置一致）：
                 # 模式开关（drag_mode_var >= 1）打开即检测，Alt 只门控实际形变（jiggle 门）。
                 gate,
-                f"\t\trun = CustomShaderDragBake{part_tag}_{ns}",
-                f"\t\trun = CustomShaderDragDetect{part_tag}_{ns}",
-                *next_detect,
+                *(f"\t\t{line}" for line in commands),
                 "\tendif",
             ])
         cloth_var = f"$ssmtcloth_{ns}_{cn}_" if comp.get('cloth') else None
@@ -6815,9 +6867,9 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         if cloth_var:
             lines += [
                 f"\t\t{cloth_var}jiggle_slot = 0",
-                f"\t\tif vb0 === ResourceSSMTCloth_{cn}_{ns}_Output_s1",
+                f"\t\tif @vb0 === @ResourceSSMTCloth_{cn}_{ns}_Output_s1",
                 f"\t\t\t{cloth_var}jiggle_slot = 1",
-                f"\t\telif vb0 === ResourceSSMTCloth_{cn}_{ns}_Output_s2",
+                f"\t\telif @vb0 === @ResourceSSMTCloth_{cn}_{ns}_Output_s2",
                 f"\t\t\t{cloth_var}jiggle_slot = 2", "\t\tendif",
             ]
         lines.extend([

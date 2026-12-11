@@ -2053,13 +2053,13 @@ class _Emitter:
             f"{self.r('DrawVB0')} = ref vb0",
             f"{self.r('DrawVB2')} = ref vb2",
             f"{self.var}slot = 0",
-            "if vb0 !== null",
+            "if @vb0 != 0",
             *(
-                f"\tlocal $cloth_matches_s{slot} = vb0 === {source(slot)}"
+                f"\tlocal $cloth_matches_s{slot} = @vb0 === @{source(slot)}"
                 for slot in (1, 2)
             ),
             *(
-                f"\tlocal $cloth_published_s{slot} = vb0 === {self.r(f'Published_s{slot}')}"
+                f"\tlocal $cloth_published_s{slot} = @vb0 === @{self.r(f'Published_s{slot}')}"
                 for slot in (1, 2)
             ),
         ]
@@ -2155,8 +2155,8 @@ class _Emitter:
                 f"\t\t{self.var}need_render = 0",
                 f"\t\tif {self.var}ready_s{slot} != time",
                 f"\t\t\t{self.var}need_render = 1",
-                "\t\telif vb0 === " + self.r(f"Native_s{slot}"),
-                "\t\telif vb0 === " + self.r(f"Published_s{slot}"),
+                "\t\telif @vb0 === @" + self.r(f"Native_s{slot}"),
+                "\t\telif @vb0 === @" + self.r(f"Published_s{slot}"),
                 "\t\telse",
                 f"\t\t\t{self.var}need_render = 1",
                 "\t\tendif",
@@ -2347,10 +2347,10 @@ def bind_bone_matrix_input(comp, ns, inputs):
     target = f"ResourceSSMTCloth_{component}_{ns}_BonePalette"
     lines = [f"{variable} = 0", f"{target} = null"]
     if inputs:
-        lines.append("if vb0 !== null")
+        lines.append("if @vb0 != 0")
     for output, (slot, palette) in inputs.items():
         lines.extend((
-            f"    if vb0 === {output}",
+            f"    if @vb0 === @{output}",
             f"        {variable} = {slot}",
             f"        {target} = ref {palette}",
             "    endif",

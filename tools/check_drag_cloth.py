@@ -337,9 +337,9 @@ class GeneratedCloth:
 
     def _eval(self, text):
         text = text.strip()
-        if "===" in text or "!==" in text:
-            symbol = "!==" if "!==" in text else "==="
-            a, b = (operand.strip().lstrip("@") for operand in text.split(symbol, 1))
+        identity = re.fullmatch(r"@?([\w-]+)\s*(===|!==)\s*@?([\w-]+)", text)
+        if identity:
+            a, symbol, b = identity.groups()
             same = self.resources.get(a) is self.resources.get(b) or (
                 a in self.resources
                 and b in self.resources
@@ -353,21 +353,33 @@ class GeneratedCloth:
                 return float(text) if "." in text or "e" in text.lower() else int(text)
             except ValueError:
                 pass
-        values = {"time": self.variables["time"]}
+        values = {"time": self.variables["time"], "frame_number": self.variables.get("frame_number", 0)}
 
         def substitute(match):
             resource_name = match["resource"]
-            if resource_name is None:
+            if match["identity"] is not None:
+                resource = self.resources.get(match["identity"])
+                pointer = resource.pointer if resource is not None else 0
+                value = getattr(pointer, "value", pointer) or 0
+            elif resource_name is None:
                 value = self.variables.get(match[0], 0)
             else:
                 resource = self.resources.get(resource_name)
-                value = resource.size if resource is not None else 0
+                field = match["field"]
+                if field == "size":
+                    value = resource.size if resource is not None else 0
+                else:
+                    dimensions = (resource.texture if resource is not None else None) or (0, 0)
+                    value = dimensions[field == "height"]
             alias = "V" + str(len(values))
             values[alias] = value
             return alias
 
-        expression = re.sub(r"(?P<resource>\bResource\w*)->size\b|\$\w+", substitute, text)
-        expression = expression.replace("&&", " and ").replace("||", " or ")
+        expression = re.sub(
+            r"@(?P<identity>[\w-]+)|(?P<resource>\b[\w-]+)->(?P<field>size|width|height)\b|\$\w+",
+            substitute, text,
+        )
+        expression = expression.replace("===", "==").replace("!==", "!=").replace("&&", " and ").replace("||", " or ")
         binary = {
             ast.Add: operator.add,
             ast.Sub: operator.sub,

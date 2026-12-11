@@ -1859,8 +1859,43 @@ class DragNodeEmitTests(unittest.TestCase):
         assert text.count("vb0 = ref ResourceDragSavedVB0_deadbeef_testns") == 2
         assert "@vb0 !== @ResourceDragLastSourceVB0_deadbeef_testns" in text
         assert "ResourceSSMTCloth_deadbeef_testns_BonePalette = ref ResourceSSMTBoneMatrixRender1ResolvedPalette" in text
+        for slot, source in (("VB0", "vb0"), ("RT", "o0"), ("View", "vs-cb0"), ("Object", "vs-cb1")):
+            resource = f"ResourceDragLastDetect{slot}_deadbeefP0_testns"
+            assert f"[{resource}]" in sections
+            assert f"@{source} !== @{resource}" in text
+            assert text.index(f"{resource} = ref {source}") < text.index("run = CustomShaderDragBake")
+        assert "if @vb0 === @ResourceSSMTBoneMatrixRender0Output" in text
+        assert "if @vb0 === @ResourceSSMTBoneMatrixRender1Output" in text
+        assert "local $drag_view_area = o0->width * o0->height" in text
+        assert "$drag_view_area >= $ssmtdrag_detect_view_area_testns" in text
+        assert text.index("run = CommandListDragClearViewHits_testns") < text.index("run = CustomShaderDragBake")
         node._remove_existing_draw_hooks(sections)
         assert not any("ResourceDragSavedVB" in line for line in sections[name])
+
+    def test_three_index_placeholder_skips_bake_and_detect_in_bone_draw(self):
+        node = _make_node(self.mod)
+        sections = _base_sections()
+        placeholder = "[TextureOverride_abc123_abc123-43191B]"
+        sections[placeholder][-1:] = ["; SSMT bone matrix before draw", "drawindexed = 3, 0, 0"]
+        comp, = node._locate_components(sections, ["abc123"])
+
+        node._emit_sections(sections, [comp], "testns")
+        node._inject_draw_hooks(sections, comp, "testns")
+
+        self.assertIn("[CustomShaderDragBakeabc123_43191P0_testns]", sections)
+        self.assertNotIn("[CustomShaderDragBakeabc123_43191P1_testns]", sections)
+        self.assertNotIn("[CustomShaderDragDetectabc123_43191P1_testns]", sections)
+        draw = "\n".join(sections[placeholder])
+        self.assertNotIn("run = CustomShaderDragBake", draw)
+        self.assertNotIn("run = CustomShaderDragDetect", draw)
+        self.assertIn("drawindexed = 3, 0, 0", draw)
+
+    def test_larger_view_discards_global_and_component_hits(self):
+        _, sections, _ = self._emit()
+        self.assertEqual(sections["[CommandListDragClearViewHits_testns]"], [
+            "clear = ResourceDragDetectID_testns -1.0",
+            "clear = ResourceDragComponentDetect_abc123_43191_testns -1.0",
+        ])
 
     def _inline_ttl_section_lines(self):
         """生产形态：TTL 内联在原段段尾，原绘制行被注释接管，参数留在注释里。"""
@@ -1927,6 +1962,9 @@ class DragNodeEmitTests(unittest.TestCase):
         # [t148] 探针必须强制精确写入（透明 pass 的混合会污染校准）
         assert "blend = ADD ONE ZERO" in s1
         assert "alpha = ADD ONE ZERO" in s1
+        assert "cull = none" in s1
+        assert "scissor_enable = false" in s1
+        assert "depth_enable = false" in s1
         self.assertIn("local $ssmtdrag_bake_off_abc123_43191P0_testns", s1)
         self.assertIn(
             "$ssmtdrag_bake_off_abc123_43191P0_testns = "
@@ -5790,12 +5828,10 @@ class DragTwoComponentIndependenceTests(unittest.TestCase):
 
         base = "\n".join(sections["[CustomShaderDragDetectdef456_43191_testns]"])
         p0 = "\n".join(sections["[CustomShaderDragDetectdef456_43191P0_testns]"])
-        p1 = "\n".join(sections["[CustomShaderDragDetectdef456_43191P1_testns]"])
         # 基座段曾取 min()=0，与 P0 变体的 3 自相矛盾；两者必须都等于掩码基准
         self.assertIn("z26 = 3", base)
         self.assertIn("z26 = 3", p0)
-        # stub 前缀 part 保留自身 base，继续读掩码的无效前缀区
-        self.assertIn("z26 = 0", p1)
+        self.assertNotIn("[CustomShaderDragDetectdef456_43191P1_testns]", sections)
 
     def test_mask_buffer_places_geometry_rows_after_prefix(self):
         """端到端：真实几何 base=3 ⇒ Position.buf 第 0 行必须落在掩码第 3 行。
