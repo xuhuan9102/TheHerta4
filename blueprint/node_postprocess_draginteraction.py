@@ -46,6 +46,16 @@ ZONES_PER_PAGE = 1
 VAR_SYNC_VALUE_BASE = 81
 VAR_SYNC_MODE_BASE = 90
 
+
+def is_linkage_only_zone(settings):
+    return not (
+        getattr(settings, "grabbable", True)
+        or getattr(settings, "drag_along_normal", False)
+        or getattr(settings, "cloth_wear_enabled", True)
+        or getattr(settings, "tear_enabled", True)
+    )
+
+
 # 合并骨架（ZZMI MergedSkeleton）在产物 ini 里的稳定标记：R-C 用它把「合并骨架上必然出现
 # 且良性」的两条诊断从 WARNING 降级为 INFO（`多个 base vertex` / `buf 与 VLR 不一致`）。
 # 依据 review-reports/t82-shapekey-drag-retest.md §2.3：合并骨架给被吸收件补了 3 行前缀
@@ -1511,6 +1521,8 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 tear_zone_row = sub.row()
                 tear_zone_row.enabled = cloth_supported
                 tear_zone_row.prop(obj.ssmt_drag_zone, "tear_enabled")
+                if is_linkage_only_zone(obj.ssmt_drag_zone):
+                    sub.label(text="联动专用（模式 1、2）", icon='INFO')
                 wear_enabled = self._cloth_enabled() and obj.ssmt_drag_zone.cloth_wear_enabled
                 if wear_enabled:
                     path_box = sub.box()
@@ -2907,7 +2919,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             params[zone_id * 2 + 1] = (
                 float(settings.damping),
                 1.0 if settings.grabbable else 0.0,
-                0.0,  # path mode 尚未进入节点 UI，保留 ABI 槽位
+                -1.0 if is_linkage_only_zone(settings) else 0.0,  # +1 保留给旧版 Path Slide
                 # 【用户 m01161】「法线方向拖拽」开关：1 = 拖拽轴锁定为点中面的法线，
                 # 鼠标位移只决定沿法线的推进量（强度）。这个分量此前恒 1.0 且着色器
                 # 从未读取，所以直接复用，不改变 ABI 形状。

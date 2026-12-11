@@ -447,6 +447,7 @@ void SockSyncRow(uint i)
 #define DETECT_SLOT_ID       0u
 #define DETECT_SLOT_HIT      1u
 #define DETECT_SLOT_NORMAL   5u
+#define DETECT_SLOT_ZONE     7u
 #define DETECT_SLOT_SCREEN_RIGHT 8u
 #define DETECT_SLOT_SCREEN_DOWN  9u
 
@@ -544,6 +545,13 @@ bool ZoneDragAlongNormal(uint zone)
     uint count;
     ZoneParams.GetDimensions(count);
     return zone * 2u + 1u < count && ZoneParams[zone * 2u + 1u].w > 0.5;
+}
+
+bool ZoneLinkageOnly(uint zone)
+{
+    uint count;
+    ZoneParams.GetDimensions(count);
+    return zone * 2u + 1u < count && ZoneParams[zone * 2u + 1u].z < -0.5;
 }
 
 // Cheap, wave-uniform (every thread reads the same IniParams-derived value,
@@ -1902,9 +1910,10 @@ void main(uint3 threadID : SV_DispatchThreadID)
     }
     else
     {
+        uint hoveredZone = ClampZoneID(ReadCaptured(DETECT_SLOT_ZONE, 0).w);
         ComputeNextPhysics(
             mouseHeld,
-            hasCapturedID,
+            hasCapturedID && !ZoneLinkageOnly(hoveredZone),
             capturedID,
             capturedCenterWorld,
             capturedNormalWorld,

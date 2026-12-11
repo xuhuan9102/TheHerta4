@@ -26,7 +26,7 @@ Texture1D<float4> IniParams       : register(t120);
 #define POKE_PARAMS        IniParams[84]
 // 1.0 = grabbable (default), 0.0 = poke/pull only -- denies the LMB+RMB
 // grab/drag combo outright for that zone; poke is untouched by this.
-// ZoneParams row1.z: 1.0 = rigid Path Slide, 0.0 = normal Jiggle.
+// ZoneParams row1.z: -1.0 = linkage only, 1.0 = rigid Path Slide, 0.0 = normal Jiggle.
 // 0 = inherit the global damping multiplier (JIGGLE_MULT_EXTRA.x), else
 // overrides it for both grab and release physics while this zone is active.
 // .x = release damping multiplier immediately after a big/hard release
@@ -80,6 +80,13 @@ bool ZoneGrabbable(uint zone)
     uint count;
     ZoneParams.GetDimensions(count);
     return zone * 2u + 1u < count && ZoneParams[zone * 2u + 1u].y > 0.5;
+}
+
+bool ZoneLinkageOnly(uint zone)
+{
+    uint count;
+    ZoneParams.GetDimensions(count);
+    return zone * 2u + 1u < count && ZoneParams[zone * 2u + 1u].z < -0.5;
 }
 
 bool ZoneIsPathSlide(uint zone)
@@ -195,7 +202,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     // default instead of whatever was actually under the cursor, wrongly
     // denying real grabs. rawZoneThisFrame is recomputed fresh every frame
     // hasHit is true, so it's always the actual current zone at press time.
-    bool newCapture = pressed && hasHit && ZoneGrabbable(ClampZoneID(rawZoneThisFrame));
+    uint hoveredZone = ClampZoneID(rawZoneThisFrame);
+    bool canDeformHit = hasHit && !ZoneLinkageOnly(hoveredZone);
+    bool newCapture = pressed && canDeformHit && ZoneGrabbable(hoveredZone);
     bool lockedCapture = held && (wasCapture || newCapture);
 
     // Poke: a lone LMB/RMB click-release (never part of the LMB+RMB grab
@@ -212,7 +221,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     // grab's own math sidesteps whatever that was rather than patching it
     // blind again.
     float pokeSign = POKE_PARAMS.x;
-    bool hasPoke = abs(pokeSign) > 0.5 && hasHit && !newCapture;
+    bool hasPoke = abs(pokeSign) > 0.5 && canDeformHit && !newCapture;
 
     // Charging: continuous (unlike hasPoke's one-frame pulse) — true for the
     // whole duration a lone LMB/RMB is held, before it's released. Used to
@@ -226,7 +235,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     // "> 0.5" check safely excludes exactly 0.5, so charging never counts
     // as a real grab.
     float chargeSign = POKE_PARAMS.w;
-    bool isCharging = abs(chargeSign) > 0.5 && hasHit && !newCapture && !lockedCapture;
+    bool isCharging = abs(chargeSign) > 0.5 && canDeformHit && !newCapture && !lockedCapture;
     bool wasCharging = capture.w > 0.25 && capture.w <= 0.5;
 
     // zoneState.w packs (sign * remaining-hold-frames); 0 = no poke active.

@@ -2488,6 +2488,23 @@ class DragNodeEmitTests(unittest.TestCase):
         np.testing.assert_allclose(params[510], [0.25, 1.5, 0.75, 2.0])
         np.testing.assert_allclose(params[511], [0.8, 0.0, 0.0, 1.0])
 
+    def test_zone_params_mark_only_regions_with_all_four_interactions_off(self):
+        flags = ("grabbable", "drag_along_normal", "cloth_wear_enabled", "tear_enabled")
+        items = [self._zone_item(zone, grabbable=False) for zone in range(len(flags) + 1)]
+        for index, item in enumerate(items):
+            settings = item.zone_object.ssmt_drag_zone
+            for flag in flags:
+                setattr(settings, flag, False)
+            if index:
+                setattr(settings, flags[index - 1], True)
+
+        node = _make_node(self.mod, zone_objects=items)
+        with tempfile.TemporaryDirectory() as directory:
+            node._write_zone_resources(directory, "testns")
+            path = Path(directory) / "res" / "drag_interaction" / "ZoneParams_testns.buf"
+            params = np.fromfile(path, dtype=np.float32).reshape(-1, 2, 4)
+            np.testing.assert_array_equal(params[:, 1, 2], [-1, 0, 0, 0, 0])
+
     def test_sparse_zone_shaders_have_no_legacy_twelve_zone_clamp(self):
         shader_dir = REPO_ROOT / "Toolset" / "drag_interaction"
         detect = (shader_dir / "rzm_object_detect.hlsl").read_text(encoding="utf-8")
