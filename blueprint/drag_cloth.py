@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 import numpy as np
 
 from ..common.safe_write import write_bytes_if_changed_atomic
+from . import drag_cross_ib
 from .drag_cloth_geometry import bake_garments
 from .drag_cloth_path import exported_path, proxy_path
 from .drag_cloth_proxy import build_limb_proxy
@@ -454,6 +455,12 @@ def _control_regions(
     if ids_path.is_file() and weights_path.is_file():
         ids = np.fromfile(ids_path, "<u4").reshape(-1, 4)
         weights = np.fromfile(weights_path, "<f4").reshape(-1, 4)
+        # Only the host receives mouse weights. Appended collider rows can
+        # never be grabbed, even when the source IB starts at vertex zero.
+        if len(ids) == len(weights) == comp["vertex_count"] < base + vertex_count:
+            extra = base + vertex_count - len(ids)
+            ids = np.pad(ids, ((0, extra), (0, 0)), constant_values=0xFFFFFFFF)
+            weights = np.pad(weights, ((0, extra), (0, 0)))
     regions = []
     for zone, empty in entries:
         settings = empty.ssmt_drag_zone
@@ -474,7 +481,7 @@ def _control_regions(
         }
         body = np.isin(names, list(collider_names))
         if not body.any():
-            raise ValueError(f"上下拖拽：区域 {zone} 的碰撞体不在衣物所在合并载体内")
+            raise ValueError(f"上下拖拽：区域 {zone} 的身体碰撞体未命中，请检查目标哈希和合并骨架组")
         rows = np.zeros(vertex_count, bool)
         rows[np.unique(triangles[selected])] = True
         if ids is not None and len(ids) >= base + vertex_count:
@@ -614,14 +621,19 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
         raise ValueError("上下拖拽：需要带物体注释的三角形索引")
     triangles, names = topology
     names = np.array([name_key(name) for name in names], object)
-    cloth = np.isin(names, list(cloth_names))
-    body = np.isin(names, list(body_names))
-    if not cloth.any():
+    if not np.isin(names, list(cloth_names)).any():
         return None
-    if not body.any():
-        raise ValueError(
-            f"上下拖拽：{comp['comp_name']} 没有命中身体碰撞体，请使用同一合并载体内的物体"
-        )
+    host_rows = len(positions)
+    base, draw_count = node._runtime_vertex_layout(comp, host_rows)
+    remote = drag_cross_ib.collect(node, root, sections, comp, names, name_key, wear=True)
+    positions, normals, triangles, names = drag_cross_ib.extend(
+        remote, positions, normals, triangles, names, base, draw_count)
+    count = draw_count + sum(len(part["rows"]) for part in remote)
+    cloth = np.isin(names, list(cloth_names))
+    if remote:
+        cloth[np.any(triangles >= host_rows, axis=1)] = False
+    if not np.isin(names, list(body_names)).any():
+        raise ValueError(f"上下拖拽：{comp['comp_name']} 没有命中身体碰撞体，请将同组身体的 DrawIB 加入目标哈希并确认物体已导出")
     stride, pos_offset, pos_type = node._get_vertex_attribute_layout("position")
     _, normal_offset, normal_type = node._get_vertex_attribute_layout("normal")
     _, tangent_offset, tangent_type = node._get_vertex_attribute_layout("tangent")
@@ -690,17 +702,18 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
         declared_stride = _field(sections[f"[{output_prefixes[source]}_s{slot}]"], "stride")
         if declared_stride is not None and int(declared_stride) != stride:
             raise ValueError("上下拖拽：蒙皮输出视图步长与当前顶点布局不一致")
-    skin_writes = _skin_writes(sections, comp, group, source, len(positions))
+    skin_writes = _skin_writes(sections, comp, group, source, host_rows)
     palette_rows = _palette_sizes(sections, skin_writes)
-    base, count = node._runtime_vertex_layout(comp, len(positions))
     blend_path = (
         Path(root)
         / node._buffer_dir(sections, comp)
         / (comp["base_name"] + "-Blend.buf")
     )
     blend = np.fromfile(blend_path, np.uint8)
-    if blend.size != len(positions) * 32:
+    if blend.size != host_rows * 32:
         raise ValueError("上下拖拽：需要四权重/四uint索引的32字节合并 Blend 缓冲")
+    if remote:
+        blend = drag_cross_ib.extend_blend(remote, blend, base, draw_count)
     weights = blend.view("<f4").reshape(-1, 8)[:, :4]
     indices = blend.view("<u4").reshape(-1, 8)[:, 4:]
     regions, zone_ids, zone_weights = _control_regions(
@@ -899,10 +912,10 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
     relative = assets.directory.relative_to(assets.mod).as_posix()
     raw_path = _field(sections[f"[{comp['base_resource']}]"], "filename")
     raw = np.fromfile(Path(root) / raw_path.replace("\\", "/"), np.uint8)
-    if raw.size != len(positions) * stride:
+    if raw.size != host_rows * stride:
         raise ValueError("上下拖拽：Position 的导出步长与顶点结构定义不一致")
-    bind = np.zeros((count, stride), np.uint8)
-    bind[base : base + len(positions)] = raw.reshape(-1, stride)
+    bind = np.zeros((draw_count, stride), np.uint8)
+    bind[base : base + host_rows] = raw.reshape(-1, stride)
     selected_rows = np.unique(
         np.concatenate(
             [item["faces"].ravel() for item in bodies] + [triangles[cloth].ravel()]
@@ -945,23 +958,24 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
     paths["bounds_shader"] = assets.put("bounds.hlsl", bounds)
     paths["copy_native_shader"] = assets.put(
         "copy_native.hlsl",
-        f"#define COPY_WORDS {count * stride // 4}\n"
+        f"#define COPY_WORDS {draw_count * stride // 4}\n"
         + (TOOLSET / "copy_native.hlsl").read_text("utf8"),
     )
     paths["gesture_shader"] = assets.put("gesture.hlsl", _shader(node, "gesture.hlsl", ""))
-    if base or count != len(positions):
+    if base or draw_count != host_rows:
         constants = "\n".join(
             f"#define {key} {value}"
             for key, value in [
                 ("VERTEX_STRIDE", stride),
                 ("BIND_VERTEX_BASE", base),
-                ("BIND_SOURCE_COUNT", len(positions)),
-                ("BIND_RUNTIME_COUNT", count),
+                ("BIND_SOURCE_COUNT", host_rows),
+                ("BIND_RUNTIME_COUNT", draw_count),
             ]
         )
         paths["copy_bind_shader"] = assets.put(
             "copy_bind.hlsl", _shader(node, "copy_bind.hlsl", constants)
         )
+    cross = drag_cross_ib.pack(remote, assets.put, node, draw_count, wear=True) if remote else None
     for index, data in enumerate(garments):
         cfg = data["config"]
         cfg[2, 2] = surface_gap
@@ -991,6 +1005,9 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
                     controls[zone] = [code, 1, 0, 0]
         data["control_zones"] = controls
         data["control_axes"] = control_axes
+        if remote:
+            cfg[0, 1] = draw_count
+            data["map"] = data["map"][:draw_count]
         p = int(cfg[0, 0])
         h = int(cfg[1, 3])
         ec = int(cfg[1, 1])
@@ -1058,6 +1075,7 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
                 ("THREADS", 256),
                 ("VERTEX_STRIDE", stride),
                 ("VERTEX_FLOATS", stride // 4),
+                ("CROSS_BODY_COUNT", count - draw_count),
                 ("POSITION_OFFSET", pos_offset // 4),
                 ("NORMAL_OFFSET", normal_offset // 4),
                 ("TANGENT_OFFSET", tangent_offset // 4),
@@ -1119,17 +1137,18 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
         "leaves": bodies[0]["leaves"],
         "body_count": bodies[0]["body_count"],
         "bodies": bodies,
-        "vertices": count,
+        "vertices": draw_count,
+        "cross": cross,
         "stride": stride,
         "vertex_base": base,
-        "source_vertices": len(positions),
+        "source_vertices": host_rows,
         "group": group,
         "occ": occ,
         "native_family": source,
         "skin_writes": skin_writes,
         "palette_rows": palette_rows,
         "dynamic_bind": (
-            comp["base_resource"] if base == 0 and len(positions) == count else None
+            comp["base_resource"] if base == 0 and host_rows == draw_count else None
         ),
     }
 
@@ -1149,6 +1168,8 @@ class _Emitter:
         self.mode = node._runtime_variable_names(ns)[0]
         self.self_collision = bool(getattr(node, "cloth_self_collision", False))
         self.bone_input = comp.get("cloth_bone_input", False)
+        self.geometry = self.r("CrossGeometry" if self.meta.get("cross") else "NativeInput")
+        self.bind_geometry = self.r("CrossBind" if self.meta.get("cross") else "BindInput")
 
     def r(self, name):
         return self.prefix + name
@@ -1269,7 +1290,7 @@ class _Emitter:
         values = {
             2: self.skin_palette(1),
             3: self.skin_palette(2),
-            24: self.r("NativeInput"),
+            24: self.geometry,
             67: self.r("DetectInput"),
             75: r("Rest"),
             79: r("Faces"),
@@ -1299,7 +1320,7 @@ class _Emitter:
             108: r("SurfaceMask"),
             109: r("BodyOwners"),
             110: r("ControlZones"),
-            111: self.r("BindInput"),
+            111: self.bind_geometry,
             112: r(f"BodyContacts_s{slot}"),
             113: r("Edges"),
             114: r("EdgeOffsets"),
@@ -1355,7 +1376,7 @@ class _Emitter:
             self.s(call("ProxySolve"), [
                 "cs = " + path + "/proxy_solve.hlsl",
                 *self.parameters(slot, 1, g),
-                "cs-t24 = ref " + self.r("NativeInput"),
+                "cs-t24 = ref " + self.geometry,
                 "cs-t28 = ref " + r("ProxyNodes"),
                 "cs-t29 = ref " + r("ProxyBody"),
                 "cs-t30 = null",
@@ -1370,7 +1391,7 @@ class _Emitter:
                 f"if time <= {self.var}solve_until",
                 f"\ty115 = {self.bodies[body]['leaves']}",
                 "else", "\ty115 = 0", "endif",
-                "cs-t24 = ref " + self.r("NativeInput"),
+                "cs-t24 = ref " + self.geometry,
                 "cs-t28 = ref " + r("ProxyRows"),
                 "cs-t29 = ref " + r("ProxyFollowers"),
                 "cs-t30 = ref " + self.r(pose),
@@ -1480,7 +1501,10 @@ class _Emitter:
                 "cs-t24 = ref " + self.r("BindInput"),
                 "cs-t95 = ref " + self.r("NativeInput"),
                 "cs-t86 = ref " + self.r("Blend"),
-                "cs-t87 = ref " + self.body_name(self.body_index(g), "BodyVerts"),
+                # Palette selection must sample the real native draw, never the
+                # remote vertices we just skinned with the candidate palette.
+                "cs-t87 = ref " + (r("Representatives") if self.meta.get("cross")
+                                   else self.body_name(self.body_index(g), "BodyVerts")),
                 "cs-t2 = ref " + self.skin_palette(1),
                 "cs-t3 = ref " + self.skin_palette(2),
                 "cs-t82 = ref " + r("Config"),
@@ -1558,7 +1582,7 @@ class _Emitter:
             self.resource(health, 1, "R32G32B32A32_FLOAT", writable=True)
             self.s(call("Stabilize"), [
                 "cs = " + path + "/stabilize.hlsl",
-                "cs-t24 = ref " + self.r("NativeInput"),
+                "cs-t24 = ref " + self.geometry,
                 "cs-t75 = ref " + r("Rest"),
                 "cs-t77 = ref " + r("State"),
                 "cs-t82 = ref " + r("Config"),
@@ -2002,6 +2026,10 @@ class _Emitter:
         self.sections[f"[{self.r('NativeSnapshot')}]"].append("misc_flags = none")
         self.resource("BindSource", stride=stride, file=paths["bind"])
         self.resource("Blend", fmt="R32G32B32A32_FLOAT", file=paths["blend"])
+        gather = []
+        if m.get("cross"):
+            gather = drag_cross_ib.emit(self.sections, self.r("Cross"), m["cross"], stride,
+                                        local_bind=self.r("BindInput"))
         for index, pool in enumerate(self.bodies):
             prefix = f"B{index}_" if index else ""
             self.resource(
@@ -2100,7 +2128,7 @@ class _Emitter:
                     [
                         "cs = " + m["directory"] + "/g0/exterior.hlsl",
                         f"y115 = {leaves}",
-                        "cs-t24 = ref " + self.r("NativeInput"),
+                        "cs-t24 = ref " + self.geometry,
                         "cs-t87 = ref " + body("BodyVerts"),
                         "cs-t89 = ref " + body("BodyOrder"),
                         "cs-t91 = ref " + body(f"Bounds_s{slot}"),
@@ -2121,7 +2149,7 @@ class _Emitter:
                             "x115 = 1",
                             f"y115 = {leaves}",
                             f"z115 = {phase}",
-                            "cs-t24 = ref " + self.r("NativeInput"),
+                            "cs-t24 = ref " + self.geometry,
                             "cs-t87 = ref " + body("BodyVerts"),
                             "cs-t89 = ref " + body("BodyOrder"),
                             "cs-t91 = null",
@@ -2283,6 +2311,14 @@ class _Emitter:
             ]
             if m["dynamic_bind"] is None:
                 lines.append("\t\t\trun = " + self.shader("CopyBind"))
+            if gather:
+                lines.extend("\t\t\t" + command for command in [
+                    "cs-t24 = ref " + self.r("NativeInput"),
+                    "cs-t86 = ref " + self.r("Blend"),
+                    "cs-t88 = ref " + self.skin_palette(slot),
+                    *gather,
+                    "cs-t24 = null", "cs-t86 = null", "cs-t88 = null",
+                ])
             if self.bodies:
                 lines.append(f"\t\t\tif time <= {self.var}solve_until")
                 for index in range(len(self.bodies)):

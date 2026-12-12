@@ -30,6 +30,6 @@ float3 ParticleNormal(uint particle)
     if(PaletteDecision[0].w<.5 || State[23].w<.5 || GarmentAmount(State[0].xy)<1e-5)return;
     DisplayNormals.GetDimensions(count);Particles.GetDimensions(particles,stride);Source.GetDimensions(sourceCount,sourceStride);
     if(count!=PARTICLE_COUNT || particles!=PARTICLE_COUNT || stride!=32 ||
-       sourceCount!=(uint)Config[0].y || sourceStride!=VERTEX_STRIDE || i>=PARTICLE_COUNT)return;
+       sourceCount!=(uint)Config[0].y+CROSS_BODY_COUNT || sourceStride!=VERTEX_STRIDE || i>=PARTICLE_COUNT)return;
     DisplayNormals[i]=float4(ParticleNormal(i),0);
 }

@@ -63,10 +63,10 @@ void main(uint3 id : SV_DispatchThreadID)
     Output.GetDimensions(outputCount);
     float progress = State[8].y;
     if (id.x >= count || progress <= 1e-5 || PaletteDecision[0].w < .5 ||
-        stride != VERTEX_STRIDE || outputCount != nativeCount * VERTEX_FLOATS)
+        stride != VERTEX_STRIDE || outputCount != (nativeCount - CROSS_BODY_COUNT) * VERTEX_FLOATS)
         return;
     uint row = ProxyRows[id.x];
-    if (row >= nativeCount) return;
+    if (row >= nativeCount - CROSS_BODY_COUNT) return;
     Vertex source = Source[row];
     float3 p = 0, normal = 0;
     float3 contactAxis = 0, contactTangent = 0;

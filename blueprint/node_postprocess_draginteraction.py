@@ -968,7 +968,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
     # ---- 基本属性 ----
     hash_values: bpy.props.StringProperty(
         name="目标哈希值",
-        description="目标 DrawIB hash 列表（= 组件列表），多个用逗号分隔。支持 IB hash 或完整名称",
+        description="多个 DrawIB 用逗号分隔，支持 IB hash 或完整名称。跨哈希碰撞请同时填写同一合并骨架组的衣物和身体哈希",
         default="",
     )
     mod_namespace: bpy.props.StringProperty(
@@ -1923,6 +1923,22 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                     palette = f"ResourceZZRedirectPalette_G{group}_s{slot}{lod_suffix or ''}"
                     if f"[{palette}]" in sections:
                         inputs[output] = palette
+        if comp.get("collision_cross") and not comp.get("cloth"):
+            # No cloth pass captured a palette for us. Follow the host draw's
+            # own skin writes, including per-carrier palette conversion.
+            from .drag_cloth import _redirect_so_prefix, _skin_writes
+
+            cross = comp["collision_cross"]
+            group = cross["group"]
+            for family, prefix in (
+                ("ResourceZZRedirectSO", _redirect_so_prefix(sections, group, comp["hash"])),
+                ("ResourceZZSkinOut", f"ResourceZZSkinOut_G{group}"),
+                (f"ResourceZZSkinOut_{comp['hash']}", f"ResourceZZSkinOut_{comp['hash']}"),
+            ):
+                for _, _, slot, palette, _ in _skin_writes(sections, comp, group, family, cross["local_rows"]):
+                    output = f"{prefix}_s{slot}"
+                    if f"[{output}]" in sections and f"[{palette}]" in sections:
+                        inputs.setdefault(output, palette)
         return inputs
 
     @staticmethod
@@ -2376,6 +2392,9 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             # 错位链的复发，宁可 fail loudly 也不能静默产出错位产物。
             self._assert_component_base_alignment(comp)
             components.append(comp)
+        if len(components) > 1:
+            from .drag_cross_ib import index_components
+            index_components(components, _blender_object_key)
         return components
 
     @staticmethod
@@ -4085,7 +4104,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
     def _write_collision_resources(self, mod_export_path, sections, comp, ns):
         """烘焙碰撞检测资源：ColliderPoints / ColliderVertexL0。
 
-        返回 True = 已写出；False = 无可烘焙内容（碰撞体选择为空/不在本组件）。
+        返回 True 表示已写出。只有同一合并骨架组的组件可以提供外部碰撞体。
         """
         vertex_count = comp["vertex_count"]
         positions = self._read_position_buf(mod_export_path, sections, comp, vertex_count)
@@ -4110,14 +4129,20 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             return False
         triangles, tri_part_names = result
 
-        collider_mask = np.zeros(source_vertex_count, dtype=bool)
+        from . import drag_cross_ib
+        host_triangles = triangles
+        remote = drag_cross_ib.collect(self, mod_export_path, sections, comp, tri_part_names,
+                                       _blender_object_key, wear=False)
+        positions, vertex_normals, triangles, tri_part_names = drag_cross_ib.extend(
+            remote, positions, vertex_normals, triangles, tri_part_names, vertex_base, vertex_count)
+        collider_mask = np.zeros(len(positions), dtype=bool)
         collision_zones = self._collider_zone_ids()
         for zone_id, empty in self._collect_enabled_zone_entries():
             if int(zone_id) not in collision_zones:
                 continue
             m = _collider_vertex_mask(
                 empty.ssmt_drag_zone,
-                source_vertex_count,
+                len(positions),
                 triangles,
                 tri_part_names,
             )
@@ -4126,7 +4151,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         if not np.any(collider_mask):
             print(
                 f"[DragInteraction][WARNING] 碰撞烘焙：{comp['comp_name']} 碰撞体对象未命中本组件任何顶点，"
-                "已跳过（请确认碰撞体属于当前 IB）"
+                "已跳过（请检查区域包含物体、碰撞体及同组目标哈希）"
             )
             return False
 
@@ -4145,7 +4170,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             return False
 
         normals = self._collider_vertex_normals(
-            positions, triangles, collider_mask, source_vertex_count
+            positions, triangles, collider_mask, len(positions)
         )
         collider_idx = np.flatnonzero(collider_mask)
         points = np.asarray(positions, dtype=np.float32)[collider_idx]
@@ -4196,8 +4221,11 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         # 切平面投影」：采样抽稀到 budget 后点距（~0.009）远大于丝袜-大腿真实间隙
         # （0.001），P-q0 与 q0 处法线几乎垂直 ⇒ dot(P-q0, n0) 塌成 0.0007 量级、
         # 且 40% 顶点符号为负，运行时阈值因此形同虚设。
+        # Only the owner can move. The other rows supply contact triangles.
+        if remote and masked is None:
+            masked = np.ones(source_vertex_count, dtype=bool)
         l0 = self._collider_contact_exact(positions, triangles, collider_mask, masked,
-                                          vertex_normals=vertex_normals)
+                                          vertex_normals=vertex_normals)[:source_vertex_count * 2]
         if vertex_base or vertex_count != source_vertex_count:
             runtime_l0 = np.zeros((vertex_count * 2, 4), dtype=np.float32)
             start = vertex_base * 2
@@ -4272,7 +4300,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             contact_rows = np.zeros(vertex_count, dtype=bool)
             contact_rows[vertex_base:vertex_base + source_vertex_count] = controlled
             cloth, adjacency = bake_cloth_adjacency(
-                np.asarray(triangles, dtype=np.int64) + vertex_base, contact_rows
+                np.asarray(host_triangles, dtype=np.int64) + vertex_base, contact_rows
             )
             if leaves and len(cloth):
                 order.tofile(os.path.join(out_dir, f"{stem}ColliderSweepOrder.buf"))
@@ -4301,9 +4329,11 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 "dims": tuple(int(d) for d in g_meta["dims"]),
                 "cell_count": int(g_meta["cell_count"]),
             }
-        if vertex_base:
+        if vertex_base or remote:
             blend_dir = self._buffer_dir(sections, comp)
             blend_path = os.path.join(mod_export_path, blend_dir, f"{comp['base_name']}-Blend.buf")
+            if remote and not os.path.isfile(blend_path):
+                raise ValueError(f"跨哈希碰撞：{stem} 缺少衣物权重缓冲")
             if os.path.isfile(blend_path):
                 blend = np.fromfile(blend_path, dtype=np.uint8)
                 if blend.size != source_vertex_count * 32:
@@ -4313,6 +4343,23 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 filename = f"{comp['base_name']}ColliderBlend.buf"
                 padded.tofile(os.path.join(mod_export_path, blend_dir, filename))
                 comp["collision_blend_file"] = f"{blend_dir}/{filename}"
+                if remote and comp.get("collision_surface"):
+                    # Keep the writable draw Blend at its native size.
+                    combined = np.concatenate([padded, *(s["blend"] for s in remote)])
+                    combined.tofile(os.path.join(out_dir, f"{stem}ColliderBlendInput.buf"))
+                    comp["collision_blend_input"] = f"{blend_dir}/{stem}ColliderBlendInput.buf"
+
+                    def put(name, data):
+                        filename = f"{stem}Collider_{name}"
+                        path = os.path.join(out_dir, filename)
+                        if isinstance(data, str):
+                            write_text_if_changed(path, data)
+                        else:
+                            data.tofile(path)
+                        return f"{blend_dir}/{filename}"
+
+                    comp["collision_cross"] = drag_cross_ib.pack(remote, put, self, vertex_count, wear=False)
+                    comp["collision_cross"]["local_rows"] = source_vertex_count
         return True
 
     def _read_position_buf(self, mod_export_path, sections, comp, vertex_count):
@@ -5415,7 +5462,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                     # 文件名必须带连字符：真实文件是 `d5e1e7ff-Blend.buf`（与 [Resourced5e1e7ffBlend]
                     # 段一致）。曾经写成 `d5e1e7ffBlend.buf` ⇒ 目录里没有该文件 ⇒ 资源加载失败、
                     # cs-t86 读不到权重，穿脱的权重投影整条链断掉（t3 §D 报的 F1）。
-                    f"filename = {comp.get('collision_blend_file') or f'{res_dir}/{stem}-Blend.buf'}",
+                    f"filename = {comp.get('collision_blend_input') or comp.get('collision_blend_file') or f'{res_dir}/{stem}-Blend.buf'}",
                 ]
                 # Persistent compute state matches RWStructuredBuffer<SockBlendRec>.
                 # The draw receives a separate plain VB snapshot at stride 32.
@@ -5430,7 +5477,12 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                     "misc_flags = none",
                 ]
         for sec, lines in comp_resources.items():
-            sections.setdefault(sec, lines)
+            # A re-export may add or remove cross-IB rows without changing
+            # the resource name. Never reuse a previous typed input layout.
+            if sec in (f"[ResourceDragJiggleBlendTyped_{cn}_{ns}]", f"[ResourceDragJiggleBlendOut_{cn}_{ns}]"):
+                sections[sec] = lines
+            else:
+                sections.setdefault(sec, lines)
 
     def _emit_vis_publish_sections(self, sections, components, ns):
         """物体显隐发布：CPU flag 变量 → ini params → 发布 CS → GPU 缓冲。
@@ -5875,6 +5927,12 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             "",
         ])
         if surface:
+            if comp.get("collision_cross"):
+                from .drag_cross_ib import emit
+                prefix = f"ResourceDragCollisionCross_{cn}_{ns}_"
+                lines.extend(emit(sections, prefix, comp["collision_cross"],
+                                  self._get_vertex_attribute_layout("position")[0]))
+                lines.append(f"cs-t24 = ref {prefix}Geometry")
             sections.update(surface_shader_sections(f"{cn}_{ns}", int(surface["leaves"]),
                                                    int(surface["face_count"]), dispatch_n, RES_SHADER_DIR))
             lines.extend(f"run = CustomShaderDragCollision{stage}{cn}_{ns}"
@@ -6937,6 +6995,10 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 end = i
                 break
         if start is not None:
+            # Remove the separator inserted with the old block. Cloth may
+            # already have appended new commands after it on a re-export.
+            if start and not present_lines[start - 1].strip():
+                start -= 1
             if end is None:
                 del present_lines[start:]
             else:

@@ -13,6 +13,8 @@
 
 常接多文件和形态键之后。填写真实 `hash_values`、`mod_namespace`。用 `ssmt.drag_zone_add` 创建区域，定位并调其 `ssmt_drag_zone` 半径／强度，设置包含网格和碰撞网格。需要联动时再启用相应输出（如 `enable_shapekey_drive`）。EFMI 与 ZZMI 家族分支独立，上下拖拽要求 ZZMI 合并骨架。
 
+跨哈希碰撞时，把衣物与身体的 DrawIB 一起填入 `hash_values`，用英文逗号分隔。在区域的「包含物体」选择衣物，在「碰撞体」选择身体。确认两者在同一 INI 内、属于同一 ZZMI 合并骨架组且顶点布局兼容。需要上下穿脱时保持区域的「可穿脱」开启。
+
 ## 场景与导出产物
 
 单独放置时只新增节点配置。加区域创建 `SSMT_DragZone_<id>` Empty。建立穿脱行程可在 `SSMT_穿脱行程` 创建起点/端点 Empty。权重预览和烘焙处理作用范围，导出写 INI 与 `res/drag_interaction` 等资源。

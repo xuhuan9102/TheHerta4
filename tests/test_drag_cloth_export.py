@@ -65,6 +65,27 @@ class ClothExportAuditTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid live proxy binding"):
                 audit(root)
 
+    def test_cross_hash_audit_requires_body_gather_in_both_slots(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            node, sections, comp = self.fixture.prepare_cross_hash(root, collision=False)
+            self.fixture.exporter.emit_components(node, sections, [comp], "unit")
+            ini = root / "fixture.ini"
+            text = "\n".join(name + "\n" + "\n".join(lines) for name, lines in sections.items())
+            ini.write_text(text, "utf8")
+            self.assertTrue(audit(root)["passed"])
+            for old, new in (
+                ("run = CustomShaderSSMTCloth_abc123_unit_CrossGather0", "; missing gather"),
+                ("cs-t88 = ref ResourceSSMTCloth_abc123_unit_SkinPalette_s2", "cs-t88 = null"),
+                ("copy Resource_def456_Position", "copy ResourceMissingPosition"),
+                ("cs-u0 = ref ResourceSSMTCloth_abc123_unit_CrossGeometry", "cs-u0 = null"),
+            ):
+                with self.subTest(old=old):
+                    self.assertIn(old, text)
+                    ini.write_text(text.replace(old, new, 1), "utf8")
+                    with self.assertRaises(ValueError):
+                        audit(root)
+
     def test_cloth_audit_allows_other_postprocessors_to_manage_textures(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

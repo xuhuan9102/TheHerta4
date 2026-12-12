@@ -26,7 +26,7 @@ float3 ParticleNormal(uint particle){return DisplayNormals[particle].xyz;}
     if(PaletteDecision[0].w<.5 || State[23].w<.5 || GarmentAmount(State[0].xy)<1e-5)return;
     Output.GetDimensions(count);Particles.GetDimensions(particles,pstride);Source.GetDimensions(sourceCount,sourceStride);
     if(count!=(uint)Config[0].y*VERTEX_FLOATS || particles!=PARTICLE_COUNT || pstride!=32 ||
-       sourceCount!=(uint)Config[0].y || sourceStride!=VERTEX_STRIDE || row>=sourceCount)return;
+       sourceCount!=(uint)Config[0].y+CROSS_BODY_COUNT || sourceStride!=VERTEX_STRIDE || row>=(uint)Config[0].y)return;
     uint particle=WearMap[row];if(particle>=PARTICLE_COUNT)return;
     uint3 ids=uint3(DisplayTriangles[row*3],DisplayTriangles[row*3+1],DisplayTriangles[row*3+2]);
     if(any(ids>=PARTICLE_COUNT))return;

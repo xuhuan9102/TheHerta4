@@ -22,6 +22,69 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+def _audit_cross_geometry(root, sections, commands, require, prefix, visible, stride, *, cloth):
+    geometry = prefix + "Geometry"
+    if geometry not in sections:
+        return
+    total = int(require(geometry, type="RWStructuredBuffer", stride=stride)["array"])
+    if total <= visible:
+        raise ValueError(f"Missing cross-hash body rows: {geometry}")
+    if cloth:
+        component = prefix.removesuffix("Cross")
+        suffix = component.removeprefix("ResourceSSMTCloth_").removesuffix("_")
+        require(prefix + "Bind", type="RWStructuredBuffer", stride=stride, array=total)
+        owner = "CommandListSSMTClothBind_" + suffix
+        blend = component + "Blend"
+    else:
+        suffix = prefix.removeprefix("ResourceDragCollisionCross_").removesuffix("_")
+        owner = "CustomShaderDragJiggle" + suffix
+        blend = "ResourceDragJiggleBlendTyped_" + suffix
+    if (root / require(blend)["filename"]).stat().st_size != total * 32:
+        raise ValueError(f"Invalid cross-hash blend size: {blend}")
+    require(owner)
+    passes = []
+    start = visible
+    while start < total:
+        index = len(passes)
+        rows = f"{prefix}Rows{index}"
+        position = f"{prefix}Position{index}"
+        require(position, type="StructuredBuffer", stride=stride)
+        ids = np.fromfile(root / require(rows, format="R32_UINT")["filename"], "<u4")
+        if not len(ids) or start + len(ids) > total:
+            raise ValueError(f"Invalid cross-hash row count: {rows}")
+        name = "CustomShader" + prefix.removeprefix("Resource") + f"Gather{index}"
+        dispatch = ((0 if index else visible) + len(ids) + 255) // 256
+        shader = require(name, dispatch=f"{dispatch}, 1, 1")
+        source = shader.get(position.lower(), "").split()
+        if len(source) != 2 or source[0] != "copy":
+            raise ValueError(f"Missing cross-hash Position copy: {name}")
+        body = require(source[1], stride=stride)
+        if "filename" in body and ids.max() >= (root / body["filename"]).stat().st_size // int(stride):
+            raise ValueError(f"Cross-hash row outside Position: {rows}")
+        bindings = {"cs-t28": position, "cs-t29": rows, "cs-u0": geometry}
+        if cloth:
+            bindings.update({"cs-u1": prefix + "Bind", "cs-t111": component + "BindInput"})
+        if not all(f"{slot} = ref {ref}" in commands[name] for slot, ref in bindings.items()):
+            raise ValueError(f"Invalid cross-hash binding: {name}")
+        passes.append("run = " + name)
+        start += len(ids)
+    lines = commands[owner]
+    starts = [i for i, line in enumerate(lines) if line == passes[0]]
+    if len(starts) != (2 if cloth else 1) or any(lines[i:i + len(passes)] != passes for i in starts):
+        raise ValueError(f"Missing cross-hash gather: {owner}")
+    if cloth:
+        for slot, index in enumerate(starts, 1):
+            if lines[index - 3:index - 1] != [f"cs-t24 = ref {component}NativeInput", f"cs-t86 = ref {blend}"]:
+                raise ValueError(f"Missing cross-hash inputs for slot {slot}: {owner}")
+            if lines[index - 1] not in (f"cs-t88 = ref {component}{kind}Palette_s{slot}"
+                                        for kind in ("Skin", "Effective")):
+                raise ValueError(f"Invalid cross-hash palette for slot {slot}: {owner}")
+    else:
+        after = starts[0] + len(passes)
+        if after >= len(lines) or lines[after] != f"cs-t24 = ref {geometry}":
+            raise ValueError(f"Missing cross-hash collision geometry: {owner}")
+
+
 def _audit_live_proxy(root, section_commands, require, component, group, rows, vertex_count):
     prefix = f"{component}_G{group}_"
     suffix = component.removeprefix("ResourceSSMTCloth_")
@@ -32,6 +95,12 @@ def _audit_live_proxy(root, section_commands, require, component, group, rows, v
 
     shader = require(f"CustomShaderSSMTClothG{group}ProxySolve_s1_{suffix}")
     source = (root / shader["cs"]).read_text("utf8")
+    extra = re.search(r"(?m)^#define CROSS_BODY_COUNT (\d+)$", source)
+    remote = int(extra[1]) if extra else 0
+    geometry = component + ("_CrossGeometry" if remote else "_NativeInput")
+    if remote:
+        for resource in (geometry, component + "_CrossBind"):
+            require(resource, type="RWStructuredBuffer", array=vertex_count + remote)
     definitions = dict(re.findall(r"(?m)^#define PROXY_(\w+) (\d+)$", source))
     branches, count, sides, levels = (int(definitions.get(k, 0)) for k in ("BRANCHES", "COUNT", "SIDES", "LEVELS"))
     if (branches not in (1, 2) or not 8 <= sides <= 32 or count % sides
@@ -43,7 +112,7 @@ def _audit_live_proxy(root, section_commands, require, component, group, rows, v
     ids = cuts[..., 0, :].view("<u4")
     weights = cuts[..., 1, :]
     binding = followers[:, :, 0]
-    if (ids.max() >= vertex_count or not np.isfinite(cuts[..., 1:, :]).all()
+    if (ids.max() >= vertex_count + remote or not np.isfinite(cuts[..., 1:, :]).all()
             or weights.min() < 0 or not np.allclose(weights.sum(-1), 1, atol=2e-5)):
         raise ValueError(f"Invalid proxy body cuts: {prefix}")
     if (not np.isfinite(nodes).all() or not np.isfinite(followers).all()
@@ -62,9 +131,9 @@ def _audit_live_proxy(root, section_commands, require, component, group, rows, v
         require(solve, dispatch=f"{branches}, 1, 1", cs=shader["cs"])
         require(apply, dispatch=f"{(len(rows)+127)//128}, 1, 1")
         for name, bindings in (
-            (solve, {"cs-t24": component + "_NativeInput", "cs-t28": prefix + "ProxyNodes",
+            (solve, {"cs-t24": geometry, "cs-t28": prefix + "ProxyNodes",
                      "cs-t29": prefix + "ProxyBody", "cs-u0": pose}),
-            (apply, {"cs-t28": prefix + "ProxyRows", "cs-t29": prefix + "ProxyFollowers",
+            (apply, {"cs-t24": geometry, "cs-t28": prefix + "ProxyRows", "cs-t29": prefix + "ProxyFollowers",
                      "cs-t30": pose, "cs-t82": prefix + "Config", "cs-u1": contact,
                      "cs-u0": f"{component}_Write_s{slot}"}),
         ):
@@ -155,7 +224,7 @@ def audit(root, *, compile_shaders=False, cloth_only=False):
             if not path.is_file():
                 raise ValueError(f"Missing {key} file: {path}")
             files += 1
-            if key.lower() == "cs" and "drag_cloth" in path.parts:
+            if key.lower() == "cs" and ("drag_cloth" in path.parts or current.startswith("CustomShaderDragCollisionCross_")):
                 shaders.add(path)
 
     assets = 0
@@ -196,6 +265,8 @@ def audit(root, *, compile_shaders=False, cloth_only=False):
         visible = int(fields.get("array", "0"))
         if visible <= 0:
             raise ValueError("Jiggle draw buffer must declare its seeded visible capacity: " + name)
+        _audit_cross_geometry(root, sections, section_commands, require,
+                              f"ResourceDragCollisionCross_{suffix}_", visible, fields["stride"], cloth=False)
         native = "ResourceDragJiggleNative_" + suffix
         raw = require(native, type="Buffer", stride=4, format="R32_UINT", misc_flags="none")
         if any(field in raw for field in ("array", "byte_width", "filename")):
@@ -255,6 +326,8 @@ def audit(root, *, compile_shaders=False, cloth_only=False):
         if component in components:
             continue
         components.add(component)
+        _audit_cross_geometry(root, sections, section_commands, require,
+                              component + "_Cross", v, require(component + "_NativeInput")["stride"], cloth=True)
         for slot in (1, 2):
             output = component + f"_Output_s{slot}"
             fields = require(output, array=v, bind_flags="unordered_access vertex_buffer", misc_flags="none")

@@ -478,12 +478,12 @@ void main(uint lane:SV_GroupIndex,uint3 dispatch:SV_DispatchThreadID)
  Source.GetDimensions(sourceCount,stride);Particles.GetDimensions(particleCount,pstride);Constraints.GetDimensions(edges);
  Faces.GetDimensions(faceCount);HemParams.GetDimensions(hemCount);EdgeOffsets.GetDimensions(ec);FaceOffsets.GetDimensions(fc);
  FaceColors.GetDimensions(bc);BodyOrder.GetDimensions(order);
- bool valid=sourceCount==(uint)Config[0].y && stride==40 && particleCount==PARTICLE_COUNT && pstride==32 && edges==(uint)Config[1].x && faceCount==(uint)Config[0].z*3 && hemCount==HEM_COUNT && ec==EDGE_COLORS+1 && fc==FACE_COLORS+1 && bc==(uint)Config[0].z && PaletteDecision[0].w>.5;
+ bool valid=sourceCount==(uint)Config[0].y+CROSS_BODY_COUNT && stride==40 && particleCount==PARTICLE_COUNT && pstride==32 && edges==(uint)Config[1].x && faceCount==(uint)Config[0].z*3 && hemCount==HEM_COUNT && ec==EDGE_COLORS+1 && fc==FACE_COLORS+1 && bc==(uint)Config[0].z && PaletteDecision[0].w>.5;
 
  uint bindCount,bindStride,bodyIndices,extCount,contactCount,blendCount,mapCount,repCount,restCount,hemMapCount;
  BindVertices.GetDimensions(bindCount,bindStride);BodyVertices.GetDimensions(bodyIndices);BodyExterior.GetDimensions(extCount);BodyContacts.GetDimensions(contactCount);
  OriginalBlend.GetDimensions(blendCount);WearMap.GetDimensions(mapCount);Representatives.GetDimensions(repCount);Rest.GetDimensions(restCount);HemMap.GetDimensions(hemMapCount);
- valid=valid && bindCount==sourceCount && bindStride==40 && bodyIndices==order*3 && extCount==order && contactCount==order && blendCount==sourceCount*2 && mapCount==sourceCount && repCount==PARTICLE_COUNT && restCount==PARTICLE_COUNT*2 && hemMapCount==PARTICLE_COUNT;
+ valid=valid && bindCount==sourceCount && bindStride==40 && bodyIndices==order*3 && extCount==order && contactCount==order && blendCount==sourceCount*2 && mapCount==(uint)Config[0].y && repCount==PARTICLE_COUNT && restCount==PARTICLE_COUNT*2 && hemMapCount==PARTICLE_COUNT;
  uint adjacencyCount,surfaceCount;BodyAdjacency.GetDimensions(adjacencyCount);SurfaceMask.GetDimensions(surfaceCount);valid=valid && adjacencyCount==order*3 && surfaceCount==order;
  uint ownerCount;BodyOwners.GetDimensions(ownerCount);valid=valid && ownerCount==order;
  uint seedCount;BodySeeds.GetDimensions(seedCount);valid=valid && seedCount==PARTICLE_COUNT;

@@ -2944,6 +2944,253 @@ RWBuffer<float4> Result : register(u0);
         )
         return node, sections, comp
 
+    def prepare_cross_hash(self, root, *, group=3, proxy=True, prefix=3, collision=True, wear=True):
+        node, sections, _ = self.prepare(root, bake=False, prefix=prefix, collision=collision)
+        folder = root / "Meshes"
+        _, _, _, _, cloth, body = fixture()
+        count = int(cloth.max()) + 1
+        nbody = int(body.max()) + 1 - count
+        for kind, width in (("Position", 40), ("Blend", 32)):
+            path = folder / f"abc123-{kind}.buf"
+            raw = np.fromfile(path, np.uint8).reshape(-1, width)
+            raw[:count].tofile(path)
+            raw[count:].tofile(folder / f"def456-{kind}.buf")
+        cloth.tofile(folder / "Index.buf")
+        (body - count).astype("<u4").tofile(folder / "Body.buf")
+        draw = sections["[TextureOverride_abc123_Draw]"]
+        del draw[-2:]
+        sections["[TextureOverride_abc123_abc123_VertexLimitRaise]"][1] = f"override_vertex_count = {count+prefix}"
+        deform = sections["[TextureOverride_VB_abc123_Position]"]
+        deform[:] = [line.replace(f"draw = {count+nbody},", f"draw = {count},") for line in deform]
+        sections["[TextureOverride_def456_Draw]"] = [
+            "hash = def456", "match_first_index = 0", "ib = ResourceBodyIB",
+            f"; [mesh:Body_copy] [vertex_count:{nbody}]", f"drawindexed = {body.size}, 0, 3",
+        ]
+        sections["[ResourceBodyIB]"] = ["type = Buffer", "format = R32_UINT", "filename = Meshes/Body.buf"]
+        sections["[Resource_def456_Position]"] = [
+            "type = Buffer", "stride = 40", "filename = Meshes/def456-Position.buf",
+        ]
+        sections["[TextureOverride_def456_def456_VertexLimitRaise]"] = [
+            "hash = def456", f"override_vertex_count = {nbody+3}", "override_byte_stride = 40",
+        ]
+        sections["[TextureOverride_VB_def456_Position]"] = [
+            "$zz_ms_occ_8 = $zz_ms_occ_8 + 1", f"vs-t0 = ResourceZZMergedSkeleton_G{group}_s1",
+        ]
+        zone = node._collect_enabled_zone_entries()[0][1].ssmt_drag_zone
+        zone.cloth_wear_enabled = wear
+        if proxy:
+            zone.include_objects = zone.include_objects[:1]
+            zone.cloth_proxy_enabled = True
+            start, end = np.eye(4), np.eye(4)
+            start[:3, 3], end[:3, 3] = (-.12, 0, 1.), (-.12, 0, .8)
+            zone.cloth_path_start = types.SimpleNamespace(matrix_world=start)
+            zone.cloth_path_end = types.SimpleNamespace(matrix_world=end)
+        node._get_reference_matrix_inv = lambda _comp: None
+        node._get_export_space_matrix = lambda: None
+        node._get_non_mirror_mirror = lambda: None
+        components = node._locate_components(sections, ["abc123", "def456"])
+        self.assertEqual(len(components), 2)
+        comp = components[0]
+        np.zeros((count + prefix, 4), "<u4").tofile(folder / "abc123JiggleZoneIDs.buf")
+        np.ones((count + prefix, 4), "<f4").tofile(folder / "abc123JiggleZoneWeights.buf")
+        node._write_jiggle_masks = lambda *_: True
+        self.assertTrue(node._bake_component_resources(str(root), sections, comp, "unit"))
+        return node, sections, comp
+
+    def test_cross_hash_uses_private_body_rows_and_keeps_draw_capacity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            node, sections, comp = self.prepare_cross_hash(Path(temp))
+            meta = comp["cloth"]
+            self.assertEqual(meta["vertices"], comp["vertex_count"])
+            self.assertTrue(comp["collision_surface"])
+            self.assertGreaterEqual(meta["bodies"][0]["faces"].min() + meta["vertex_base"], meta["vertices"])
+            self.assertLess(meta["garments"][0]["proxy_rows"].max(), meta["vertices"])
+            node._emit_sections(sections, [comp], "unit")
+            for slot in (1, 2):
+                output = sections[f"[ResourceSSMTCloth_abc123_unit_Output_s{slot}]"]
+                self.assertIn(f"array = {comp['vertex_count']}", output)
+
+    def test_cross_hash_rejects_another_skeleton_group(self):
+        with tempfile.TemporaryDirectory() as temp, self.assertRaisesRegex(ValueError, "骨架组"):
+            self.prepare_cross_hash(Path(temp), group=4)
+
+    def test_cross_hash_reexport_preserves_existing_present_and_drops_old_bindings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            node, sections, comp = self.prepare_cross_hash(root)
+            node.mod_namespace = "unit"
+            sections["[Present]"] = ["run = CustomShaderShape", "; --- SSMT DIRECT SHAPEKEY PRESENT END ---", ""]
+            ini = root / "model.ini"
+            for attempt in range(2):
+                node._emit_sections(sections, [comp], "unit")
+                node._emit_present_and_constants(sections, [comp], "unit")
+                node._write_ordered_dict_to_ini(sections, str(ini))
+                text = ini.read_text("utf8")
+                self.assertEqual(text.count("[CustomShaderSSMTCloth_abc123_unit_CrossGather0]"), 1)
+                if attempt:
+                    self.assertEqual(sections["[Present]"], previous)
+                previous = list(sections["[Present]"])
+                sections, _, _ = node._read_ini_to_ordered_dict(str(ini))
+            self.assertFalse(any("CrossGather" in key or "CrossGeometry" in key for key in sections))
+            # Returning to a single IB should remove the old manifest-owned
+            # gather files, without changing the native draw capacity.
+            folder = root / comp["cloth"]["directory"]
+            self.assertTrue((folder / "cross_0.buf").is_file())
+            _, _, local = self.prepare(root)
+            self.assertEqual(root / local["cloth"]["directory"], folder)
+            self.assertFalse(list(folder.glob("cross_*")))
+            self.assertEqual((folder / "blend.buf").stat().st_size, local["vertex_count"] * 32)
+
+    def test_cross_hash_regular_drag_tracks_host_skin_palette_without_wear(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            node, sections, comp = self.prepare_cross_hash(root, wear=False)
+            self.assertFalse(comp.get("cloth"))
+            deform = sections["[TextureOverride_VB_abc123_Position]"]
+            for slot in (1, 2):
+                converted = f"ResourceZZPaletteConv_C7_s{slot}"
+                sections[f"[{converted}]"] = list(sections[f"[ResourceZZMergedSkeleton_G3_s{slot}]"])
+                index = deform.index(f"    vs-t0 = ResourceZZMergedSkeleton_G3_s{slot}")
+                deform[index] = f"    vs-t0 = {converted}"
+            node._emit_sections(sections, [comp], "unit")
+            jiggle = sections["[CustomShaderDragJiggleabc123_unit]"]
+            for slot in (1, 2):
+                self.assertIn(f"cs-t88 = ref ResourceZZPaletteConv_C7_s{slot}", [s.strip() for s in jiggle])
+            self.assertNotIn("SSMTCloth", "\n".join(jiggle))
+            self.assertEqual((root / comp["collision_blend_file"]).stat().st_size, comp["vertex_count"] * 32)
+            self.assertEqual((root / comp["collision_blend_input"]).stat().st_size, comp["collision_cross"]["count"] * 32)
+
+    def test_cross_hash_mesh_uses_remote_body_without_regular_collision(self):
+        with tempfile.TemporaryDirectory() as temp:
+            node, sections, comp = self.prepare_cross_hash(Path(temp), proxy=False, prefix=0, collision=False)
+            self.assertNotIn("collision_surface", comp)
+            meta = comp["cloth"]
+            self.assertTrue(meta["cross"]["count"] > comp["vertex_count"])
+            for data in meta["garments"]:
+                self.assertNotIn("proxy_nodes", data)
+                self.assertEqual(len(data["map"]), comp["vertex_count"])
+                self.assertEqual(len(data["body_levels"]), meta["cross"]["count"])
+            node._emit_sections(sections, [comp], "unit")
+            self.assertIn("cs-t111 = ref ResourceSSMTCloth_abc123_unit_CrossBind",
+                          sections["[CustomShaderSSMTClothG0Advect_s1_abc123_unit]"])
+
+    @unittest.skipUnless(sys.platform == "win32", "D3D11 execution requires Windows")
+    def test_cross_hash_mesh_drag_only_changes_grabbed_garment(self):
+        from tools.check_drag_cloth import GeneratedCloth
+
+        with tempfile.TemporaryDirectory() as temp:
+            node, sections, comp = self.prepare_cross_hash(Path(temp), proxy=False, collision=False)
+            node._emit_sections(sections, [comp], "unit")
+            r = GeneratedCloth(temp, sections, comp)
+            try:
+                r.prepare_identity()
+                first, second = comp["cloth"]["garments"]
+                active = first["map"] != 0xFFFFFFFF
+                fixed = second["map"] != 0xFFFFFFFF
+                row = int(np.flatnonzero(active)[20])
+                r.frame(hit_row=row)
+                for i in range(15):
+                    result = r.frame(600 - i * 4, True, row)
+                np.testing.assert_array_equal(result[fixed], r.native[fixed])
+                delta = result.view("<f4").reshape(-1, 10) - r.native.view("<f4").reshape(-1, 10)
+                self.assertTrue(np.isfinite(delta).all())
+                self.assertGreater(np.abs(delta[active, :3]).max(), .01)
+            finally:
+                r.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "D3D11 execution requires Windows")
+    def test_cross_hash_surface_stops_on_skinned_donor_not_its_bind_pose(self):
+        from tools.check_drag_cloth import GeneratedCloth
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            node, sections, comp = self.prepare_cross_hash(root)
+            node._emit_sections(sections, [comp], "unit")
+            (root / "res/drag_interaction").mkdir(parents=True, exist_ok=True)
+            node._copy_shaders(str(root / "res/drag_interaction"))
+            commands = sections["[CustomShaderDragJiggleabc123_unit]"]
+            start = commands.index("run = CustomShaderDragCollisionCross_abc123_unit_Gather0")
+            finish = commands.index("run = CustomShaderDragCollisionApplyabc123_unit")
+            sections["[TestCross]"] = [
+                "cs-t24 = ref TestHost", "cs-u5 = ref Candidate", "y101 = 0.001",
+                "cs-t86 = ResourceDragJiggleBlendTyped_abc123_unit",
+                "cs-t87 = ResourceDragColliderTriGridVerts_abc123_unit",
+                "cs-t88 = ref TestPalette", *commands[start:finish+1],
+                "cs-u5 = null", "cs-t24 = null",
+            ]
+            r = GeneratedCloth(root, sections, comp)
+            try:
+                r.prepare_identity()
+                native = r.native.copy().view("<f4").reshape(-1, 10)
+                r.external("TestHost", native, 40, structured=True)
+                candidate = native.copy()
+                candidate[3:, 0] -= .03
+
+                def solve(offset):
+                    palette = np.eye(4, dtype="<f4")[:3].copy()
+                    palette[0, 3] = offset
+                    r.external("TestPalette", palette, 16, 2)
+                    r.external("Candidate", candidate, 40, structured=True, flags=136)
+                    r.execute("TestCross")
+                    res = r.resource("Candidate")
+                    return r.gpu.read_bytes(res.pointer, res.size).copy().view("<f4").reshape(-1, 10)
+
+                # Rightmost row of the left stocking is 5 mm outside its body.
+                stopped = solve(0.)
+                self.assertGreater(stopped[3, 0], candidate[3, 0] + .02)
+                np.testing.assert_array_equal(stopped[:3], native[:3])
+                np.testing.assert_allclose(solve(1.), candidate, atol=1e-6)
+            finally:
+                r.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "D3D11 execution requires Windows")
+    def test_cross_hash_proxy_follows_live_body_and_two_slots(self):
+        from tools.check_drag_cloth import GeneratedCloth
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            node, sections, comp = self.prepare_cross_hash(root)
+            node._emit_sections(sections, [comp], "unit")
+            data = comp["cloth"]["garments"][0]
+            r = GeneratedCloth(root, sections, comp)
+            try:
+                r.prepare_identity()
+                native = r.native.copy().view("<f4").reshape(-1, 10)
+                rows = data["proxy_rows"]
+                top = rows[native[rows, 2] > .99]
+
+                def drag(y, slot=1):
+                    result = r.frame(y, True, int(top[0]), slot=slot,
+                                     camera_basis=[[1, 0, 0], [0, 0, -1]])
+                    self.assertEqual(result.shape, r.native.shape)
+                    return result.copy().view("<f4").reshape(-1, 10)
+
+                np.testing.assert_array_equal(drag(600), native)
+                full = drag(816)
+                np.testing.assert_allclose(full[top, 2], .8, atol=.002)
+                np.testing.assert_array_equal(full[data["map"] == 0xFFFFFFFF], native[data["map"] == 0xFFFFFFFF])
+                donor = np.fromfile(root / "Meshes/def456-Position.buf", "<f4").reshape(-1, 10)
+                donor[:, 0] += .012
+                r.external("Resource_def456_Position", donor, 40, flags=1)
+                moved = drag(816)
+                np.testing.assert_allclose(moved[top, :3], full[top, :3] + [.012, 0, 0], atol=3e-5)
+                # Force the second instance into a different space, then switch back.
+                second = native.copy()
+                second[3:, 0] += .065
+                palette = np.eye(4, dtype="<f4")[:3].copy()
+                palette[0, 3] = .065
+                r.external("ResourceZZRedirectSO_G3_s2", second, 40, flags=25)
+                r.external("ResourceZZMergedSkeleton_G3_s2", palette, 16, 2)
+                r.capture_skin_inputs((2,))
+                for slot, offset in ((2, .065), (1, 0.)):
+                    result = drag(816, slot)
+                    np.testing.assert_allclose(result[top, 2], .8, atol=.002)
+                    joined = r.resource("ResourceSSMTCloth_abc123_unit_CrossGeometry")
+                    values = r.gpu.read_bytes(joined.pointer, joined.size).view("<f4").reshape(-1, 10)
+                    np.testing.assert_allclose(values[len(native):, :3], donor[:, :3] + [offset, 0., 0.], atol=1e-6)
+            finally:
+                r.close()
+
     def test_single_mesh_proxy_exports_with_full_arrow_in_both_modes(self):
         proxy = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy_core")
         for limb_slide in (False, True):
