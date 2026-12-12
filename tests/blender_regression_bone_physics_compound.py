@@ -353,6 +353,24 @@ def test_self_collision_list():
         assert b"SSMT_PHYSICS_SELF_COLLISION" in shader
         assert b"SSMT_PHYSICS_COMPOUND" not in shader
 
+        # The self pair owns its deep-contact policy. Only the third lane changes,
+        # so a live edit needs a new input buffer but the same shader variant.
+        preview = view._LivePreview.__new__(view._LivePreview)
+        preview.node, preview.scene = node, scene
+        before = preview._settings()
+        payload = np.frombuffer(cfg.assets()[-1][1], "<f4").reshape(-1, 4)
+        np.testing.assert_array_equal(payload[-2], (0., 3., 0., 0.))
+        for index in (0, 1):
+            node.physics_bodies[index].allow_self_deep_overlap = True
+            assert preview._settings() != before
+            before = preview._settings()
+            edited = physics.build_bone_physics(node, scene, node._rig_configuration(scene), 5,
+                                                lambda _rig: False, node._physics_reserved_variables())
+            rows = np.frombuffer(edited.assets()[-1][1], "<f4").reshape(-1, 4)
+            np.testing.assert_array_equal(rows[:-2], payload[:-2])
+            np.testing.assert_array_equal(rows[-2], (0., 3., float(index), 0.))
+            assert packing.solver_shader_source(b"example", edited.assets()) == shader
+
         node.physics_self_index = next(i for i, row in enumerate(node.physics_self_colliders)
                                        if row.body_id == saved_id)
         select()  # Removal still uses the selected list entry, not the viewport.

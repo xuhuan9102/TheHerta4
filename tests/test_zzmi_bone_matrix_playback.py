@@ -848,6 +848,147 @@ def test_three_layer_field_fades_between_rigid_and_collision_capsules():
     assert abs(separation_change(.14)) < 2e-6
 
 
+@pytest.fixture(scope="module")
+def contact_solver():
+    if sys.platform != "win32":
+        pytest.skip("Uses the DX11 WARP preview solver")
+    renderer = importlib.import_module(package.__name__ + ".common.zzmi_bone_physics_preview_dx11")
+    # Share the compiled shader and device across cases, keeping simulation state private.
+    backend = renderer._PreviewBackend()
+    return lambda settings: renderer.PreviewSolver(settings, backend=backend)
+
+
+@pytest.mark.parametrize("shape, fps, substeps, mass", [
+    ("box", 120, True, .1), ("box", 60, False, .1), ("capsule", 60, False, .01),
+])
+def test_resting_capsule_settles_and_releases_when_support_moves_away(contact_solver, shape, fps, substeps, mass):
+    support = physics.Capsule(0, -1, 1, (0., 0., -.1), (0., 1., 0.), (0., 0., 0.),
+                              .1, .06, 1., 0., 0., .35, 1.)
+    body = physics.Capsule(1, -1, 2, (0., 0., .024), (0., 1., 0.), (0., 0., .024),
+                           .025, .035, mass, 7., 28., .35, 1.)
+    if shape == "box":
+        # A tiny tilt used to alternate the torque between the two ends every step.
+        surface = physics.RoundedBox((.2, .1, .2), (1., 0., 0.), .01)
+        support = replace(support, box=surface, radius=.2, half_segment=0., axis=(0., 0., 1.))
+        body = replace(body, axis=(0., np.cos(.06), np.sin(.06)), center=(0., 0., .026), head=(0., 0., .026))
+    settings = physics.BonePhysics((support, body), (-1, 1), "$physics", "$debug", "", "", "",
+                                   True, False, 1., 8., use_substeps=substeps)
+    source = np.repeat(np.eye(4, dtype="<f4")[None, :3], 2, axis=0)
+    solver = contact_solver(settings)
+    try:
+        def pose(frame):
+            return solver.step(source, frame / fps, frame, 0, 1., 8.)[1]
+
+        poses = np.array([pose(i) for i in range(3 * fps)])
+        assert np.isfinite(poses).all()
+        # Sample each physics step, since two alternating poses can alias at half rate.
+        tail = poses[-fps:]
+        centers = tail @ np.r_[body.center, 1.]
+        assert .01 < centers[:, 2].min() and centers[:, 2].max() < .026
+        assert np.ptp(tail[:, :, :3], axis=0).max() < 1e-3
+        assert np.ptp(centers, axis=0).max() < 1e-4
+        source[0, 2, 3] = -.2
+        for frame in range(3 * fps, 3 * fps + fps // 10):
+            released = pose(frame) @ np.r_[body.center, 1.]
+        assert released[2] < centers[-1, 2] - .02
+    finally:
+        solver.close()
+
+
+def test_static_friction_matches_moving_surface_at_contact_point(contact_solver):
+    surface = physics.RoundedBox((.05, .05, .05), (1., 0., 0.), .005)
+    floor = physics.Capsule(0, -1, 1, (0., 0., -.05), (0., 0., 1.), (0., 0., 0.),
+                            .05, 0., 1., 0., 0., 1., 1., box=surface)
+    ball = physics.Capsule(1, -1, 2, (0., 0., .02), (0., 1., 0.), (0., 0., .02),
+                           .025, 0., .1, 0., 0., 1., 1.)
+    settings = physics.BonePhysics((floor, ball), (-1, 1), "$physics", "$debug", "", "", "",
+                                   True, False, 0., 8.)
+    source = np.repeat(np.eye(4, dtype="<f4")[None, :3], 2, axis=0)
+    solver = contact_solver(settings)
+    try:
+        solver.step(source, 0., 0, 0, 0., 8.)
+        source[0, 0, 3] = .0002
+        posed = solver.step(source, 1 / 120, 1, 0, 0., 8.)
+        # The impulse acts halfway between the two overlapping surfaces.
+        contact = np.array([0., 0., (.02 - ball.radius) / 2, 1.])
+        np.testing.assert_allclose(posed[1, 0] @ contact, source[0, 0, 3], atol=1e-6)
+    finally:
+        solver.close()
+
+
+def test_restitution_only_changes_fast_impacts(contact_solver):
+    bodies = tuple(physics.Capsule(slot, -1, mode, (0., 0., 0.), (0., 1., 0.), (0., 0., 0.),
+                                   .025, 0., .1, 0., 0., 0., 1.) for slot, mode in ((0, 1), (1, 2)))
+    speeds = []
+    for bounce in (0., .8):
+        pair = tuple(replace(body, restitution=bounce) for body in bodies)
+        settings = physics.BonePhysics(pair, (-1, 1), "$physics", "$debug", "", "", "", True, False, 0., 8.)
+        solver = contact_solver(settings)
+        source = np.repeat(np.eye(4, dtype="<f4")[None, :3], 2, axis=0)
+        try:
+            for reset, approach in enumerate((.1, 1.)):
+                source[0, 0, 3] = -.049 - approach / 120
+                solver.step(source, 0., 0, reset, 0., 8.)
+                source[0, 0, 3] = -.049
+                speeds.append(solver.step(source, 1 / 120, 1, reset, 0., 8.)[1, 0, 3] * 120)
+        finally:
+            solver.close()
+    slow, fast, slow_elastic, fast_elastic = speeds
+    assert slow > 0. and slow_elastic == pytest.approx(slow, abs=1e-6)
+    np.testing.assert_allclose([fast, fast_elastic], [1., 1.8], atol=1e-5)
+
+
+def test_resting_contact_sleeps_and_wakes_on_any_input_change(contact_solver):
+    renderer = importlib.import_module(package.__name__ + ".common.zzmi_bone_physics_preview_dx11")
+    # A flat support keeps the body from rolling off between wake-up checks.
+    surface = physics.RoundedBox((.2, .1, .2), (1., 0., 0.), .01)
+    support = physics.Capsule(0, -1, 1, (0., 0., -.1), (0., 0., 1.), (0., 0., 0.),
+                              .2, 0., 1., 0., 0., .35, 1., box=surface)
+    body = physics.Capsule(1, -1, 2, (0., 0., .024), (0., 1., 0.), (0., 0., .024),
+                           .025, .035, .1, 7., 28., .35, 1.)
+    settings = physics.BonePhysics((support, body), (-1, 1), "$physics", "$debug", "", "", "",
+                                   True, False, 1., 8.)
+    source = np.repeat(np.eye(4, dtype="<f4")[None, :3], 2, axis=0)
+    solver = contact_solver(settings)
+    size = settings.state_rows * 16
+    staging = solver._buffer(None, size=size, usage=3, access=0x20000)
+
+    def steps():
+        renderer._call(solver.context, 47, None, (renderer.P, renderer.P), staging, solver.state)
+        mapped = renderer.Mapping()
+        renderer._check(renderer._call(solver.context, 14, renderer.HR,
+                                       (renderer.P, renderer.U, renderer.U, renderer.U, renderer.P),
+                                       staging, 0, 1, 0, renderer.ct.byref(mapped)))
+        try:
+            state = np.frombuffer(renderer.ct.string_at(mapped.pointer, size), "<f4").reshape(-1, 4)
+            return state[2 + 6 * len(settings.capsules), 3]
+        finally:
+            renderer._call(solver.context, 15, None, (renderer.P, renderer.U), staging, 0)
+
+    try:
+        frame = 0
+        gravity, force = 1., 8.
+        for change in ("rotation", "gravity", "strength", "translation"):
+            for _ in range(180):
+                settled = solver.step(source, frame / 60, frame, 0, gravity, force)
+                frame += 1
+            assert steps() == 0, change
+            if change == "rotation":
+                source[1] = _rotation(.1)  # The motion reference itself stays fixed.
+            elif change == "gravity":
+                gravity = .8
+            elif change == "strength":
+                force = 6.
+            else:
+                source[0, 2, 3] = -.2
+            awake = solver.step(source, frame / 60, frame, 0, gravity, force)
+            frame += 1
+            assert steps() == 2, change
+        assert awake[1, 2, 3] < settled[1, 2, 3] - .001
+    finally:
+        solver.close()
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Uses the DX11 WARP preview solver")
 def test_overlapping_rigid_capsules_do_not_repel_each_other():
     renderer = importlib.import_module(package.__name__ + ".common.zzmi_bone_physics_preview_dx11")
@@ -860,6 +1001,39 @@ def test_overlapping_rigid_capsules_do_not_repel_each_other():
     try:
         solver.step(source, 0., 0, 0, 0., 8.)
         np.testing.assert_allclose(solver.step(source, 1 / 60, 1, 0, 0., 8.), source, atol=2e-6)
+    finally:
+        solver.close()
+
+
+@pytest.mark.parametrize("ordinary, self_flags, repel_self", [
+    (True, None, True),
+    (False, (True, True), False),
+    (True, (True, False), True),
+    (True, (False, True), True),
+    (True, (True, True), False),
+])
+def test_deep_self_contact_is_independent_of_external_contact(contact_solver, ordinary, self_flags, repel_self):
+    # The middle dynamic body touches a fixed collider on X and a listed
+    # dynamic partner on Y. Both contacts start inside the deep zone.
+    fixed = physics.Capsule(0, -1, 1, (-.06, 0., 0.), (0., 0., 1.), (0., 0., 0.),
+                            .05, 0., 1., 0., 0., 0., 1.)
+    middle = replace(fixed, slot=1, mode=2, center=(0., 0., 0.), allow_deep_overlap=ordinary)
+    other = replace(middle, slot=2, center=(0., .06, 0.), collision_layers=1, group_layers=2)
+    middle = replace(middle, collision_layers=3)
+    fixed = replace(fixed, collision_layers=1)
+    if self_flags is not None:
+        middle = replace(middle, allow_self_deep_overlap=self_flags[0])
+        other = replace(other, allow_self_deep_overlap=self_flags[1])
+    settings = physics.BonePhysics((fixed, middle, other), (-1, 1, 2), "$physics", "$debug", "", "", "",
+                                   True, False, 0., 8., self_collision_slots=(1, 2))
+    solver = contact_solver(settings)
+    source = np.repeat(np.eye(4, dtype="<f4")[None, :3], 3, axis=0)
+    try:
+        solver.step(source, 0., 0, 0, 0., 8.)
+        posed = solver.step(source, 1 / 120, 1, 0, 0., 8.)
+        assert (posed[1, 0, 3] > 1e-5) == (not ordinary)
+        assert (posed[1, 1, 3] < -1e-5) == repel_self
+        assert (posed[2, 1, 3] > 1e-5) == repel_self
     finally:
         solver.close()
 

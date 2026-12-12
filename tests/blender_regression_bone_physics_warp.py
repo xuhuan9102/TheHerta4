@@ -7,6 +7,7 @@ This fixture drives contact only, not the complete palette/constraint solver.
 from pathlib import Path
 from runpy import run_path
 import sys
+from dataclasses import replace
 from functools import lru_cache
 from time import monotonic
 import ctypes as ct
@@ -51,7 +52,7 @@ void main(uint3 id: SV_DispatchThreadID)
     a.radius = Capsules[1].w; b.radius = Capsules[6].w;
     a.halfSegment = Capsules[2].w; b.halfSegment = Capsules[7].w;
     a.rotation = float4(0,0,0,1); b.rotation = float4(0,0,0,1);
-    a.localAxis = float3(0,1,0); b.localAxis = a.localAxis;
+    a.localAxis = normalize(Capsules[2].xyz); b.localAxis = normalize(Capsules[7].xyz);
     a.mode = (uint)Capsules[0].z; b.mode = (uint)Capsules[5].z;
     a.inverseMass = a.mode == 2 ? 1.0 : 0.0; b.inverseMass = b.mode == 2 ? 1.0 : 0.0;
     a.inverseInertia = 1.0; b.inverseInertia = 1.0;
@@ -66,10 +67,11 @@ void main(uint3 id: SV_DispatchThreadID)
         b.meshFirst = (uint)JointOptions[table+3u].x; b.meshCount = (uint)JointOptions[table+3u].y;
     }
     a.meshScale = 1.0; b.meshScale = 1.0;
-    float depth = apply_contact(a,b,8.0,1.0/60.0);
+    float depth = apply_contact(a,b,8.0,1.0/60.0,false);
     Palette[0]=depth;
     Palette[1]=a.velocity.x; Palette[2]=a.velocity.y; Palette[3]=a.velocity.z;
     Palette[4]=b.velocity.x; Palette[5]=b.velocity.y; Palette[6]=b.velocity.z;
+    Palette[7]=b.angular.x; Palette[8]=b.angular.y; Palette[9]=b.angular.z;
 }
 """
 bytecode=compile_fast(("#define SSMT_PHYSICS_COMPOUND 1\n#define SSMT_PHYSICS_BODIES 4\n" + prefix + probe).encode())
@@ -100,26 +102,38 @@ b=actor(1,2,part.center,part.radius,part)
 k=Physics.BonePhysics((a,b),(-1,1),"$p","$d","","","",True,False,0.,8.)
 hit("hull-v-hull",k,lambda result: result[0]>0 and result[4]<0)
 
+# With unit inverse mass and inertia, angular Z / linear X measures the
+# torque arm. A near-parallel capsule should load the face near its center.
+for tilt in (-.001, .001):
+    tilted = replace(actor(1, 2, (.081, .5, 0.), .025), axis=(tilt, 1., 0.), half_segment=.035)
+    config = replace(k, capsules=(a, tilted))
+    hit(("near-parallel hull contact", tilt), config,
+        lambda result: result[4] > 0. and 0. < result[9] * np.sign(tilt) < .001 * result[4])
+
 if "--cache-io" in sys.argv:
     # Follows ProjectBunny's exact on-disk cache convention. Uses the fixture's
     # real CS bytecode to test the container/write gate, not to export a mod.
     import os
-    from concurrent.futures import Future
+    from concurrent.futures import Future, TimeoutError as FutureTimeout
     from tempfile import TemporaryDirectory
 
     exporter = importlib.import_module(f"{ctx['ROOT'].name}.common.zzmi_bone_matrix_playback")
     original_prepare = render.prepare_preview_shader
+    original_wait = exporter._SHADER_WAIT_S
     prepared = Future()
     attempts = []
     render.prepare_preview_shader = lambda settings: (attempts.append(settings), prepared)[1]
     text = f"[CustomShaderSSMTBonePhysics7]\ncs = res/{Physics.SHADER}\n"
     with TemporaryDirectory(prefix="herta_compound_cache_", dir=ROOT / "tests") as directory:
         try:
+            # An unfinished test Future never completes. Exercise the export
+            # timeout immediately, then verify a completed Future can publish.
+            exporter._SHADER_WAIT_S = 0
             path = Path(directory)
             try:
                 exporter._compound_shader_assets(text, prefix.encode(), path, k)
             except ValueError as exc:
-                assert "后台预编译" in str(exc) and not any(path.iterdir())
+                assert isinstance(exc.__cause__, FutureTimeout) and not any(path.iterdir())
             else:
                 raise AssertionError("unready shader must not publish game assets")
             assert attempts == [k]
@@ -139,10 +153,11 @@ if "--cache-io" in sys.argv:
             try:
                 exporter._compound_shader_assets(text, prefix.encode(), path, k)
             except ValueError as exc:
-                assert "后台预编译" in str(exc)
+                assert isinstance(exc.__cause__, FutureTimeout)
             else:
                 raise AssertionError("a timestamp-mismatched cache must not publish")
         finally:
+            exporter._SHADER_WAIT_S = original_wait
             render.prepare_preview_shader = original_prepare
     print("PASS: cold export denied, DXBC validates, cache uses exact Windows timestamp, stale copy rejected")
 
@@ -175,7 +190,7 @@ void main(uint3 id: SV_DispatchThreadID)
     }
     // The production shader runs the existing external branch before the extra self list.
     Body c = actor[2], d = actor[3];
-    float external = apply_contact(c, d, 8.0, 1.0/60.0);
+    float external = apply_contact(c, d, 8.0, 1.0/60.0, false);
     actor[2] = c;
     if (opts > 1u)
     {
@@ -185,12 +200,13 @@ void main(uint3 id: SV_DispatchThreadID)
             [loop] for (uint i = 0u; i < (uint)descriptor.z; ++i)
             {
                 uint a, b;
-                if (!read_self_pair(JointOptions[(uint)descriptor.y + i], 4u, a, b))
+                float4 pair = JointOptions[(uint)descriptor.y + i];
+                if (!read_self_pair(pair, 4u, a, b))
                     continue;
                 Body first = actor[a], second = actor[b];
                 if (self_can_contact(first, second))
                 {
-                    apply_contact(first, second, 8.0, 1.0/60.0);
+                    apply_contact(first, second, 8.0, 1.0/60.0, pair.z != 1.0);
                     actor[a] = first;
                     actor[b] = second;
                 }
@@ -203,8 +219,6 @@ void main(uint3 id: SV_DispatchThreadID)
 """
 self_bytecode = compile_fast(("#define SSMT_PHYSICS_COMPOUND 1\n#define SSMT_PHYSICS_SELF_COLLISION 1\n"
                               "#define SSMT_PHYSICS_BODIES 4\n" + prefix + self_probe).encode())
-from dataclasses import replace
-
 def run_pair(first, second, picks):
     outside = actor(2, 2, (1.085, .5, 0.), .05)
     wall = actor(3, 1, (1., .5, 0.), .05)
@@ -228,6 +242,14 @@ both = run_pair(first, second, (0, 1))
 assert np.array_equal(no_pair, one) and np.array_equal(one, wall_not_in_list)
 assert both[0] < -1e-5 and both[1] > 1e-5 and np.isclose(-both[0] / both[1], 4.0)
 assert np.array_equal(no_pair[2:], both[2:]) and both[2] > 0.0
+deep = replace(second, center=(.06, .5, 0.))
+allow_first = replace(first, allow_self_deep_overlap=True)
+allow_second = replace(deep, allow_self_deep_overlap=True)
+for a, b in ((first, deep), (allow_first, deep), (first, allow_second)):
+    held = run_pair(a, b, (0, 1))
+    assert held[0] < 0. and held[1] > 0.
+    np.testing.assert_array_equal(held[2:], both[2:])
+np.testing.assert_array_equal(run_pair(allow_first, allow_second, (0, 1)), no_pair)
 print("PASS: rigid-only self pairs, symmetry/mass, listed vs unlisted, unchanged external field")
 
 
@@ -287,7 +309,7 @@ if "--dense-bench" in sys.argv:
         body.meshScale = 1.0;
         body.rotation = float4(0,0,0,1);
         float3 dir = normalize(float3(cos(id.x * .67), .19 + .023 * id.x, sin(id.x * .67)));
-        Palette[id.x] = dot(piece_support(body, piece, dir, false), dir);
+        Palette[id.x] = dot(piece_support(body, piece, dir), dir);
     }
     """
     support_program = compile_fast(("#define SSMT_PHYSICS_COMPOUND 1\n#define SSMT_PHYSICS_BODIES 4\n"

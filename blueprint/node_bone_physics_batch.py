@@ -14,7 +14,7 @@ class SSMT_BonePhysicsBatchSettings(bpy.types.PropertyGroup):
 _DYNAMIC = (
     "mass", "damping", "air_drag", "angle", "stiffness", "gravity_scale",
     "pin_translation", "limit_twist", "twist_angle", "recovery_gap", "allow_deep_overlap",
-    "limit_linear",
+    "allow_self_deep_overlap", "limit_linear",
 )
 _FIELDS = {}
 _ENUM_MIXED = -1

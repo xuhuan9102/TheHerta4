@@ -95,6 +95,14 @@ def main():
         assert tuple(tuple(vert.co) for vert in original_mesh.vertices) == original_coords
 
         select(shapes[0], shapes[1])
+        assert node.physics_batch_settings.allow_deep_overlap
+        assert not node.physics_batch_settings.allow_self_deep_overlap
+        node.physics_bodies[1].allow_self_deep_overlap = True
+        assert node.physics_batch_settings.allow_self_deep_overlap_mixed == "MIXED"
+        enum("allow_self_deep_overlap_mixed", "ON")
+        enum("allow_deep_overlap_mixed", "OFF")
+        assert all(b.allow_self_deep_overlap and not b.allow_deep_overlap for b in node.physics_bodies[:2])
+        assert not node.physics_bodies[2].allow_self_deep_overlap and node.physics_bodies[2].allow_deep_overlap
         node.physics_bodies[1].limit_twist = True
         assert node.physics_batch_settings.limit_twist_mixed == "MIXED"
         enum("limit_twist_mixed", "ON")

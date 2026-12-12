@@ -467,7 +467,7 @@ class _LivePreview:
         fields = ("slot", "kind", "radius", "length", "mass", "damping", "stiffness", "static_friction",
                   "dynamic_friction", "restitution", "group_layers", "collision_layers", "linear_lower",
                   "linear_upper", "angle", "gravity_scale", "pin_translation", "air_drag", "limit_twist",
-                  "twist_angle", "recovery_gap", "shape", "allow_deep_overlap")
+                  "twist_angle", "recovery_gap", "shape", "allow_deep_overlap", "allow_self_deep_overlap")
         bodies = tuple(tuple(getattr(body, field) for field in fields) + tuple(shape_offset(body))
                        + (_physical_shape_signature(body),)
                        for body in self.node.physics_bodies)

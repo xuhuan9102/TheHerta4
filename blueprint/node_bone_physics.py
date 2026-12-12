@@ -108,8 +108,12 @@ class SSMT_BonePhysicsBody(bpy.types.PropertyGroup):
         description="超过此距离时局部拉回偏离的刚体，零表示关闭",
     )
     allow_deep_overlap: bpy.props.BoolProperty(
-        name="允许深穿透", default=True,
-        description="深穿区停止排斥；关闭后保持排斥并限幅修正穿入",
+        name="普通碰撞允许深穿透", default=True,
+        description="与跟随骨骼的碰撞体深度重叠时停止排斥。关闭后保持排斥并限幅修正穿入",
+    )
+    allow_self_deep_overlap: bpy.props.BoolProperty(
+        name="自碰撞允许深穿透", default=False,
+        description="仅影响自碰撞名单内的刚体。双方都勾选时，深度重叠才会停止排斥",
     )
     pin_translation: bpy.props.BoolProperty(
         name="锁定挂点平移", default=False, description="让接到动画父骨的刚体分支保持挂点相连，保留物理旋转",
@@ -587,6 +591,7 @@ def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved, *, previ
             if item and item.kind == "DYNAMIC" and item.limit_linear else None,
             box=collision_box, compound=compound,
             allow_deep_overlap=item.allow_deep_overlap if item and item.kind == "DYNAMIC" else True,
+            allow_self_deep_overlap=bool(item and item.kind == "DYNAMIC" and item.allow_self_deep_overlap),
         ))
     return BonePhysics(
         tuple(capsules), build_followers(capsules, parents, capacity), *physics_controls(node, reserved),

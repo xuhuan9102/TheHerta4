@@ -229,48 +229,84 @@ float3 parallel_contact(float3 pa, float3 pb, float3 offset, float3 u, float3 v)
     return lerp(midpoint, (pA + pB) * 0.5, parallel);
 }
 
-void apply_contact_impulse(inout Body a, inout Body b, float3 leverA, float3 leverB,
-                           float3 normal, float depth, float fieldRadius, float strength, float stepTime)
+// Velocity change at the contact per unit impulse along direction (J M^-1 J^T).
+float contact_inverse_mass(Body a, Body b, float3 leverA, float3 leverB, float3 direction,
+                           out float3 spinA, out float3 spinB)
 {
-    bool block = a.blockDeepOverlap || b.blockDeepOverlap;
-    float response = smoothstep(0.0, 0.25, depth);
-    if (!block)
-        response *= 1.0 - smoothstep(0.25, 0.5, depth);
+    float3 armA = cross(leverA, direction), armB = cross(leverB, direction);
+    spinA = inverse_inertia(a, armA);
+    spinB = inverse_inertia(b, armB);
+    return a.inverseMass + b.inverseMass + max(0.0, dot(armA, spinA) + dot(armB, spinB));
+}
+
+void apply_contact_impulse(inout Body a, inout Body b, float3 leverA, float3 leverB,
+                           float3 normal, float depth, float fieldRadius, float strength, float stepTime,
+                           bool block)
+{
+    float fade = block ? 1.0 : 1.0 - smoothstep(0.25, 0.5, depth);
+    float response = smoothstep(0.0, 0.25, depth) * fade;
     float3 relative = a.velocity + cross(a.angular, leverA) - b.velocity - cross(b.angular, leverB);
-    float reducedMass = rcp(a.inverseMass + b.inverseMass);
-    float closingSpeed = min(0.0, dot(relative, normal));
-    // Restitution only answers the closing part of the contact, so resting stacks stay put.
-    float bounce = min(a.restitution, b.restitution);
-    float rebound = bounce * max(0.0, -closingSpeed) * reducedMass / stepTime;
-    float normalForce = (min(strength * 2.0, strength - 14.0 * reducedMass * closingSpeed) + rebound) * response;
+    float3 spinA, spinB;
+    float invNormalMass = contact_inverse_mass(a, b, leverA, leverB, normal, spinA, spinB);
+    float vn = dot(relative, normal);
+
+    // Implicit, critically damped spring through the authored force/depth curve.
+    // h*omega = h*sqrt(k/m), k = F / penetration. Only push, never pull.
+    float force = strength * response;
+    float penetration = max(depth * fieldRadius, 1e-6);
+    float hOmega = stepTime * sqrt(force * invNormalMass / penetration);
+    float damping = hOmega * (2.0 + hOmega);
+    float springImpulse = stepTime * force / (1.0 + damping);
+    float normalImpulse = max(0.0, springImpulse - damping * vn / ((1.0 + damping) * invNormalMass));
+    // Do not bounce on the small approach velocity gravity generates every step.
+    float threshold = max(0.25, 2.0 * 9.81 * stepTime);
+    float impact = smoothstep(threshold, 2.0 * threshold, -vn);
+    float rebound = (1.0 + min(a.restitution, b.restitution)) * impact * fade;
+    normalImpulse = max(normalImpulse, -vn * rebound / invNormalMass);
+    a.angular += spinA * normalImpulse;
+    b.angular -= spinB * normalImpulse;
+
+    // Solve Coulomb friction after the normal impulse, including its torque.
+    relative += normalImpulse * (cross(spinA, leverA) + cross(spinB, leverB));
     float3 tangent = relative - normal * dot(relative, normal);
     float tangentSpeed = length(tangent);
-    // Coulomb friction: hold still while the peak static force covers the tangent impulse,
-    // otherwise slide on the smaller dynamic force.
-    float required = tangentSpeed * reducedMass / stepTime;
-    float peak = sqrt(a.staticFriction * b.staticFriction) * normalForce;
-    float tangentForce = required <= peak ? required : sqrt(a.dynamicFriction * b.dynamicFriction) * normalForce;
-    tangentForce = min(tangentForce, required);
-    float3 impulse = stepTime * (normalForce * normal - tangentForce * tangent / max(tangentSpeed, 1e-6));
+    float3 impulse = normalImpulse * normal;
+    if (tangentSpeed > 1e-6 && normalImpulse > 0.0)
+    {
+        tangent /= tangentSpeed;
+        float required = tangentSpeed / contact_inverse_mass(a, b, leverA, leverB, tangent, spinA, spinB);
+        float peak = sqrt(a.staticFriction * b.staticFriction) * normalImpulse;
+        float friction = required <= peak ? required
+            : min(required, sqrt(a.dynamicFriction * b.dynamicFriction) * normalImpulse);
+        impulse -= friction * tangent;
+        a.angular -= friction * spinA;
+        b.angular += friction * spinB;
+    }
     a.contactForce += impulse / stepTime;
     b.contactForce -= impulse / stepTime;
     a.velocity += impulse * a.inverseMass;
     b.velocity -= impulse * b.inverseMass;
-    a.angular += inverse_inertia(a, cross(leverA, impulse));
-    b.angular -= inverse_inertia(b, cross(leverB, impulse));
     if (a.contact >= 0.0) a.contact = max(a.contact, response);
     if (b.contact >= 0.0) b.contact = max(b.contact, response);
+    // As a collider backs out, resolve residual overlap without adding kinetic
+    // energy. The integration pass bounds this shift and excludes it from velocity.
+    float shift = stepTime * max(0.0, springImpulse - normalImpulse);
     if (block)
-    {
-        // Correct deep overlap separately from velocity so the panel cannot launch out of the contact.
-        float distance = max(0.0, depth - 0.25) * fieldRadius;
-        float3 correction = normal * (0.7 * distance * reducedMass);
-        a.contactCorrection += correction * a.inverseMass;
-        b.contactCorrection -= correction * b.inverseMass;
-    }
+        shift += 0.7 * max(0.0, depth - 0.25) * fieldRadius / (a.inverseMass + b.inverseMass);
+    a.contactCorrection += normal * (shift * a.inverseMass);
+    b.contactCorrection -= normal * (shift * b.inverseMass);
 }
 
-float apply_capsule_contact(inout Body a, inout Body b, float strength, float stepTime)
+struct Contact
+{
+    float3 normal;
+    float3 leverA;
+    float3 leverB;
+    float depth;
+    float radius;
+};
+
+Contact capsule_contact(Body a, Body b)
 {
     float3 u = axis_of(a) * a.halfSegment;
     float3 v = axis_of(b) * b.halfSegment;
@@ -278,28 +314,21 @@ float apply_capsule_contact(inout Body a, inout Body b, float strength, float st
     float sumRadius = a.radius + b.radius;
     float3 gap = max(abs(offset) - abs(u) - abs(v), 0.0);
     if (dot(gap, gap) >= sumRadius * sumRadius)
-        return 0.0;
+        return (Contact)0;
     float3 pa, pb;
     closest_points(-u, u, offset-v, offset+v, pa, pb);
     float3 delta = pa - pb;
     float distance = length(delta);
     float penetration = sumRadius - distance;
     float radius = a.mode != 2 ? a.radius : b.mode != 2 ? b.radius : min(a.radius, b.radius);
-    float depth = penetration / radius;
-    if (penetration <= 0.0 || strength <= 0.0)
-        return max(0.0, depth);
-    if (depth >= 0.5 && !a.blockDeepOverlap && !b.blockDeepOverlap)
-    {
-        a.contact = -1.0;
-        b.contact = -1.0;
-        return depth;
-    }
+    if (penetration <= 0.0)
+        return (Contact)0;
     float offsetLength = length(offset);
     float3 normal = distance > 1e-6 ? delta / distance
         : offsetLength > 1e-6 ? -offset / offsetLength : float3(1, 0, 0);
     float3 contact = parallel_contact(pa, pb, offset, u, v) + 0.5 * (b.radius - a.radius) * normal;
-    apply_contact_impulse(a, b, contact, contact - offset, normal, depth, radius, strength, stepTime);
-    return depth;
+    Contact result = { normal, contact, contact - offset, penetration / radius, radius };
+    return result;
 }
 
 float box_distance(float3 location, float3 halfExtent)
@@ -308,14 +337,38 @@ float box_distance(float3 location, float3 halfExtent)
     return length(max(delta, 0.0)) + min(0.0, max(delta.x, max(delta.y, delta.z)));
 }
 
-float apply_box_contact(inout Body capsule, inout Body box, float strength, float stepTime)
+// A capsule lying across a face can bear load at both ends. Clip the projected
+// segment to the face and combine the two pressures at their weighted center.
+// Keep the closest point for a rounded edge or a single touching end.
+float3 capsule_face_point(float3 center, float3 axis, float3 core, float3 normal,
+                          float radius, float3 closest)
+{
+    float3 face = step(0.99999, abs(normal));
+    if (!any(face) || dot(axis, axis) < 1e-12)
+        return closest;
+    float3 extent = core + face * (abs(center) + abs(axis));
+    float3 invAxis = rcp(max(abs(axis), 1e-8));
+    float3 lo = (-extent - center * sign(axis)) * invAxis;
+    float3 hi = ( extent - center * sign(axis)) * invAxis;
+    float start = max(-1.0, max(lo.x, max(lo.y, lo.z)));
+    float end = min(1.0, min(hi.x, min(hi.y, hi.z)));
+    if (start >= end)
+        return closest;
+    float3 middle = center + axis * (0.5 * (start + end));
+    float3 span = axis * (0.5 * (end - start));
+    float halfDrop = dot(normal, span);
+    float midDepth = radius + dot(abs(normal), core) - dot(normal, middle);
+    return midDepth > abs(halfDrop) ? middle - span * (halfDrop / max(midDepth, 1e-6)) : closest;
+}
+
+Contact capsule_box_contact(Body capsule, Body box)
 {
     float3x3 axes = box_axes(box);
     float3 center = mul(axes, capsule.position - box.position);
     float3 axis = mul(axes, axis_of(capsule) * capsule.halfSegment);
     float3 gap = max(abs(center) - abs(axis) - box.boxHalf, 0.0);
     if (dot(gap, gap) >= capsule.radius * capsule.radius)
-        return 0.0;
+        return (Contact)0;
 
     // Distance to a convex rounded box is convex along the capsule segment.
     float3 core = box.boxHalf - box.boxCorner;
@@ -341,15 +394,8 @@ float apply_box_contact(inout Body capsule, inout Body box, float strength, floa
     float outsideLength = length(outside);
     float penetration = capsule.radius + box.boxCorner - box_distance(location, core);
     float fieldRadius = capsule.mode == 2 ? min(box.boxHalf.x, box.boxHalf.z) : capsule.radius;
-    float depth = penetration / fieldRadius;
-    if (penetration <= 0.0 || strength <= 0.0)
-        return max(0.0, depth);
-    if (depth >= 0.5 && !capsule.blockDeepOverlap && !box.blockDeepOverlap)
-    {
-        capsule.contact = -1.0;
-        box.contact = -1.0;
-        return depth;
-    }
+    if (penetration <= 0.0)
+        return (Contact)0;
     float3 normal;
     if (outsideLength > 1e-6)
         normal = outside / outsideLength;
@@ -364,11 +410,13 @@ float apply_box_contact(inout Body capsule, inout Body box, float strength, floa
         else
             normal = float3(0, 0, signs.z);
     }
-    float3 leverBox = mul(location + normal * (0.5 * penetration - capsule.radius), axes);
-    float3 leverCapsule = box.position + leverBox - capsule.position;
-    apply_contact_impulse(capsule, box, leverCapsule, leverBox, mul(normal, axes),
-                          depth, fieldRadius, strength, stepTime);
-    return depth;
+    float3 support = capsule_face_point(center, axis, core, normal, capsule.radius + box.boxCorner, location);
+    float supportDepth = penetration - dot(normal, support - location);
+    float3 contact = support + normal * (0.5 * supportDepth - capsule.radius);
+    float3 leverBox = mul(contact, axes);
+    float3 leverCapsule = mul(contact - center, axes);
+    Contact result = { mul(normal, axes), leverCapsule, leverBox, penetration / fieldRadius, fieldRadius };
+    return result;
 }
 
 bool separating_axis(float3 axis, float3 delta, float3x3 axesA, float3 coreA, float3x3 axesB, float3 coreB,
@@ -406,12 +454,12 @@ float3 box_feature(float3 fromCenter, float3 direction, float3x3 axes, float3 co
     return mul(lerp(local, towards, smoothstep(0.0, 0.075, abs(normal))), axes);
 }
 
-float apply_box_pair(inout Body a, inout Body b, float strength, float stepTime)
+Contact box_contact(Body a, Body b)
 {
     float3 delta = a.position - b.position;
     float reach = length(a.boxHalf) + length(b.boxHalf);
     if (dot(delta, delta) >= reach * reach)
-        return 0.0;
+        return (Contact)0;
 
     float3x3 axesA = box_axes(a), axesB = box_axes(b);
     float3 coreA = a.boxHalf - a.boxCorner, coreB = b.boxHalf - b.boxCorner;
@@ -421,13 +469,13 @@ float apply_box_pair(inout Body a, inout Body b, float strength, float stepTime)
     [loop] for (uint i = 0; i < 3u; ++i)
     {
         if (separating_axis(axesA[i], delta, axesA, coreA, axesB, coreB, rounding, separation, normal))
-            return 0.0;
+            return (Contact)0;
         if (separating_axis(axesB[i], delta, axesA, coreA, axesB, coreB, rounding, separation, normal))
-            return 0.0;
+            return (Contact)0;
         [loop] for (uint j = 0; j < 3u; ++j)
             if (separating_axis(cross(axesA[i], axesB[j]), delta, axesA, coreA, axesB, coreB,
                                 rounding, separation, normal))
-                return 0.0;
+                return (Contact)0;
     }
 
     float3 pointA = box_feature(-0.5 * delta, -normal, axesA, coreA);
@@ -443,25 +491,16 @@ float apply_box_pair(inout Body a, inout Body b, float strength, float stepTime)
         float3 gap = delta + pointA - pointB;
         float distance = length(gap);
         if (distance >= rounding)
-            return 0.0;
+            return (Contact)0;
         if (distance > 1e-6)
             normal = gap / distance;
         separation = distance;
     }
     float3 colliderHalf = a.mode == 2 ? b.boxHalf : a.boxHalf;
     float radius = min(colliderHalf.x, colliderHalf.z);
-    float depth = (rounding - separation) / radius;
-    if (strength <= 0.0)
-        return depth;
-    if (depth >= 0.5 && !a.blockDeepOverlap && !b.blockDeepOverlap)
-    {
-        a.contact = -1.0;
-        b.contact = -1.0;
-        return depth;
-    }
     float3 leverB = 0.5 * (delta + pointA + pointB + normal * (b.boxCorner - a.boxCorner));
-    apply_contact_impulse(a, b, leverB - delta, leverB, normal, depth, radius, strength, stepTime);
-    return depth;
+    Contact result = { normal, leverB - delta, leverB, (rounding - separation) / radius, radius };
+    return result;
 }
 
 
@@ -504,7 +543,7 @@ float piece_bound(Body body, uint piece)
     return piece == 0u ? shape_bound(body) : JointOptions[piece].w * body.meshScale;
 }
 
-float3 piece_support(Body body, uint piece, float3 direction, bool average)
+float3 piece_support(Body body, uint piece, float3 direction)
 {
     if (piece != 0u)
     {
@@ -512,44 +551,35 @@ float3 piece_support(Body body, uint piece, float3 direction, bool average)
         uint count = (uint)JointOptions[piece + 1u].x;
         float3 best = JointOptions[piece + 2u].xyz;
         float furthest = dot(best, local);
-        float3 sum = best;
-        uint ties = 1u;
         [loop] for (uint i = 1u; i < count; ++i)
         {
             float3 candidate = JointOptions[piece + 2u + i].xyz;
             float projection = dot(candidate, local);
-            if (projection > furthest + (average ? 1e-6 : 0.0))
+            if (projection > furthest)
             {
                 best = candidate;
                 furthest = projection;
-                sum = candidate;
-                ties = 1u;
-            }
-            else if (average && abs(projection - furthest) <= 1e-6)
-            {
-                sum += candidate;
-                ++ties;
             }
         }
-        return body.position + rotate(body.rotation, (average ? sum / ties : best) * body.meshScale);
+        return body.position + rotate(body.rotation, best * body.meshScale);
     }
     if (body.boxHalf.x > 0.0)
     {
         float3x3 axes = box_axes(body);
         float3 projection = mul(axes, direction);
-        float3 signs = average ? sign(projection) : 2.0 * step(0.0, projection) - 1.0;
+        float3 signs = 2.0 * step(0.0, projection) - 1.0;
         return body.position + mul(signs * (body.boxHalf - body.boxCorner), axes)
             + direction * body.boxCorner;
     }
     float3 axis = axis_of(body);
     float projection = dot(axis, direction);
-    float side = average ? sign(projection) : (projection < 0.0 ? -1.0 : 1.0);
+    float side = projection < 0.0 ? -1.0 : 1.0;
     return body.position + axis * (body.halfSegment * side) + direction * body.radius;
 }
 
 float3 minkowski_support(Body a, uint i, Body b, uint j, float3 direction)
 {
-    return piece_support(a, i, direction, false) - piece_support(b, j, -direction, false);
+    return piece_support(a, i, direction) - piece_support(b, j, -direction);
 }
 
 float3 perpendicular(float3 axis)
@@ -665,8 +695,43 @@ bool gjk_intersects(Body first, uint i, Body second, uint j, float3 initial, out
     return false;  // A bounded no-contact fallback is safer than an unstable impulse.
 }
 
+// Only the winning normal needs a center of pressure. Keep the extreme
+// points for GJK and depth, then weight nearby supports for the torque arm.
+float3 support_center(Body body, uint piece, float3 direction, float3 tip, float penetration)
+{
+    if (piece != 0u)
+    {
+        float3 local = rotate(conjugate(body.rotation), direction);
+        float peak = dot(tip - body.position, direction) / body.meshScale;
+        float band = max(1e-6, min(penetration / body.meshScale, 0.05 * JointOptions[piece].w));
+        float3 sum = 0.0;
+        float weight = 0.0;
+        uint count = (uint)JointOptions[piece + 1u].x;
+        [loop] for (uint i = 0u; i < count; ++i)
+        {
+            float3 vertex = JointOptions[piece + 2u + i].xyz;
+            float w = saturate(1.0 - (peak - dot(vertex, local)) / band);
+            sum += w * vertex;
+            weight += w;
+        }
+        return weight > 0.0 ? body.position + rotate(body.rotation, sum * (body.meshScale / weight)) : tip;
+    }
+    if (body.boxHalf.x > 0.0)
+    {
+        float3x3 axes = box_axes(body);
+        float3 core = body.boxHalf - body.boxCorner;
+        float3 drop = mul(axes, direction) * core;
+        float3 side = clamp(drop / max(penetration - abs(drop), 1e-6), -1.0, 1.0);
+        return body.position + mul(side * core, axes) + direction * body.boxCorner;
+    }
+    float3 span = axis_of(body) * body.halfSegment;
+    float drop = dot(span, direction);
+    float side = clamp(drop / max(penetration - abs(drop), 1e-6), -1.0, 1.0);
+    return body.position + span * side + direction * body.radius;
+}
+
 void contact_direction(Body a, uint i, Body b, uint j, float3 delta, float3 direction,
-                       inout float distanceOut, inout float3 normal, inout float3 midpoint)
+                       inout float distanceOut, inout float3 normal, inout float3 tipA, inout float3 tipB)
 {
     float square = dot(direction, direction);
     if (square < 1e-16)
@@ -674,23 +739,24 @@ void contact_direction(Body a, uint i, Body b, uint j, float3 delta, float3 dire
     direction *= rsqrt(square);
     if (dot(direction, delta) < 0.0)
         direction = -direction;
-    float3 first = piece_support(a, i, -direction, true);
-    float3 second = piece_support(b, j, direction, true);
+    float3 first = piece_support(a, i, -direction);
+    float3 second = piece_support(b, j, direction);
     float depth = dot(second - first, direction);
     if (depth > 0.0 && depth < distanceOut)
     {
         distanceOut = depth;
         normal = direction;
-        midpoint = 0.5 * (first + second);
+        tipA = first;
+        tipB = second;
     }
 }
 
-float apply_compound_contact(inout Body a, inout Body b, float strength, float stepTime)
+Contact compound_contact(Body a, Body b)
 {
     float limit = shape_bound(a) + shape_bound(b);
     float3 offset = a.position - b.position;
     if (dot(offset, offset) >= limit * limit)
-        return 0.0;
+        return (Contact)0;
 
     // Each body carries exactly one convex hull, so the pair needs one GJK query.
     uint i = a.meshFirst, j = b.meshFirst;
@@ -698,10 +764,10 @@ float apply_compound_contact(inout Body a, inout Body b, float strength, float s
     float3 delta = piece_center(a, i) - piece_center(b, j);
     float4x3 simplex;
     if (dot(delta, delta) >= (ra + rb) * (ra + rb) || !gjk_intersects(a, i, b, j, delta, simplex))
-        return 0.0;
+        return (Contact)0;
 
     float distanceOut = 1e10;
-    float3 normal = 0.0, midpoint = 0.0;
+    float3 normal = 0.0, tipA = 0.0, tipB = 0.0;
     // GJK determines contact on the real hull. Use a bounded, sampled contact
     // normal, not an unbounded manifold solver. Collect every probe direction
     // first so the hull sample has a single call site.
@@ -721,45 +787,51 @@ float apply_compound_contact(inout Body a, inout Body b, float strength, float s
         probes[8u + axes] = rotate(b.rotation, unit);
     }
     [loop] for (uint sample = 0u; sample < 11u; ++sample)
-        contact_direction(a, i, b, j, delta, probes[sample], distanceOut, normal, midpoint);
+        contact_direction(a, i, b, j, delta, probes[sample], distanceOut, normal, tipA, tipB);
+    if (distanceOut >= 1e9 || !all(isfinite(normal)))
+        return (Contact)0;
     float radius = max(0.001, a.mode == 2u && b.mode == 2u ? min(ra, rb) : a.mode == 2u ? rb : ra);
-    float bestDepth = distanceOut < 1e9 && all(isfinite(normal)) ? distanceOut / radius : 0.0;
-    float bestRadius = radius;
-    float3 bestNormal = normal, bestPoint = midpoint;
-    if (bestDepth <= 0.0 || strength <= 0.0)
-        return bestDepth;
-    if (bestDepth >= 0.5 && !a.blockDeepOverlap && !b.blockDeepOverlap)
-    {
-        a.contact = -1.0;
-        b.contact = -1.0;
-        return bestDepth;
-    }
-    apply_contact_impulse(a, b, bestPoint - a.position, bestPoint - b.position,
-                          bestNormal, bestDepth, bestRadius, strength, stepTime);
-    return bestDepth;
+    float3 midpoint = 0.5 * (support_center(a, i, -normal, tipA, distanceOut)
+                           + support_center(b, j, normal, tipB, distanceOut));
+    Contact result = { normal, midpoint - a.position, midpoint - b.position, distanceOut / radius, radius };
+    return result;
 }
 #endif
 
-float apply_primitive_contact(inout Body a, inout Body b, float strength, float stepTime)
+Contact find_contact(Body a, Body b)
 {
+#if SSMT_PHYSICS_COMPOUND
+    if (a.meshCount > 0u || b.meshCount > 0u)
+        return compound_contact(a, b);
+#endif
     if (a.boxHalf.x > 0.0 && b.boxHalf.x > 0.0)
-        return apply_box_pair(a, b, strength, stepTime);
+        return box_contact(a, b);
     if (a.boxHalf.x > 0.0)
-        return apply_box_contact(b, a, strength, stepTime);
+    {
+        Contact c = capsule_box_contact(b, a);
+        Contact swapped = { -c.normal, c.leverB, c.leverA, c.depth, c.radius };
+        return swapped;
+    }
     if (b.boxHalf.x > 0.0)
-        return apply_box_contact(a, b, strength, stepTime);
-    return apply_capsule_contact(a, b, strength, stepTime);
+        return capsule_box_contact(a, b);
+    return capsule_contact(a, b);
 }
 
-float apply_contact(inout Body a, inout Body b, float strength, float stepTime)
+float apply_contact(inout Body a, inout Body b, float strength, float stepTime, bool block)
 {
     if (!groups_allow(a, b))
         return 0.0;
-#if SSMT_PHYSICS_COMPOUND
-    if (a.meshCount > 0u || b.meshCount > 0u)
-        return apply_compound_contact(a, b, strength, stepTime);
-#endif
-    return apply_primitive_contact(a, b, strength, stepTime);
+    Contact c = find_contact(a, b);
+    if (c.depth <= 0.0 || strength <= 0.0)
+        return c.depth;
+    if (c.depth >= 0.5 && !block)
+    {
+        a.contact = -1.0;
+        b.contact = -1.0;
+        return c.depth;
+    }
+    apply_contact_impulse(a, b, c.leverA, c.leverB, c.normal, c.depth, c.radius, strength, stepTime, block);
+    return c.depth;
 }
 
 
@@ -1024,6 +1096,23 @@ void main()
     State.GetDimensions(stateRows);
     bool hasTargets = stateRows >= historyStart + 1u + 2u * count;
     bool hasMotionState = motionStateRow < stateRows;
+#if SSMT_PHYSICS_SELF_COLLISION
+    // Reuse the unused part of the former pair table, or the appended rows
+    // on small rigs. Older short buffers retain the point-speed test.
+    uint restStart = historyStart + 1u + 2u * count;
+    if (restStart + 2u * count > offsetStart)
+        restStart = motionStateRow + 2u;
+    bool trackRestPose = selfPairs > 0u && restStart + 2u * count <= stateRows;
+#endif
+    // Treat the rig as a single island: joints, soft links and self pairs may
+    // all transfer motion. Keep the sleep clock in unused angular state lanes.
+    const float sleepDelay = 0.5;
+    float strength = max(0.0, IniParams[47].x);
+    bool unchanged = advance && enabled && !reset && !rebase && hasTargets
+        && motionStateRow + 1u < stateRows && strength > 0.0;
+    if (unchanged)
+        unchanged = all(State[motionStateRow+1u].zw == float2(control.w, strength));
+    float restTime = sleepDelay;
     float maxLag = 0.85 * max(1.0, sizeScale);
     uint limitedCount = 0;
     uint motionReference = count;
@@ -1132,7 +1221,16 @@ void main()
         body.position = reset ? body.target : State[state].xyz;
         body.rotation = reset ? body.targetRotation : State[state+1u];
         body.velocity = reset ? 0 : State[state+2u].xyz;
-        body.angular = reset ? 0 : State[state+3u].xyz;
+        float4 angularState = reset ? 0.0 : State[state+3u];
+        body.angular = angularState.xyz;
+        if (unchanged)
+        {
+            uint targetRow = historyStart + 1u + 2u * i;
+            unchanged = all(State[targetRow] == float4(body.target, 1.0))
+                && all(State[targetRow+1u] == body.targetRotation)
+                && State[state+2u].w == body.radius;
+            restTime = min(restTime, angularState.w);
+        }
         body.contact = reset ? 0 : State[state].w;
         body.contactForce = reset ? 0 : State[state+5u].xyz;
         if (rebase)
@@ -1253,7 +1351,10 @@ void main()
         uint iterations = (uint)clamp(abs(settings.z), 1.0, 12.0);
         uint jointPasses = 0u;
         uint recoveries = 0u;
-        float strength = max(0.0, IniParams[47].x);
+        if (!unchanged || limitedCount > 0u)
+            restTime = 0.0;
+        if (restTime >= sleepDelay)
+            steps = 0u;
         [loop] for (uint step = 0; step < steps; ++step)
         {
             float3 stepP[MaxBodies];
@@ -1309,16 +1410,20 @@ void main()
                 {
                     uint a = owner;
                     uint b;
+                    bool block;
                     if (selfPass)
                     {
-                        if (!read_self_pair(JointOptions[selfStart + partner], count, a, b))
+                        float4 pair = JointOptions[selfStart + partner];
+                        if (!read_self_pair(pair, count, a, b))
                             continue;
+                        block = pair.z != 1.0;
                     }
                     else
                     {
                         b = dynamic ? colliderIndices[partner] : dynamicIndices[partner];
                         if (b <= a)
                             continue;
+                        block = bodies[a].blockDeepOverlap || bodies[b].blockDeepOverlap;
                     }
                     Body first = bodies[a], second = bodies[b];
                     if (selfPass && !self_can_contact(first, second))
@@ -1336,8 +1441,9 @@ void main()
                     if (b <= a)
                         continue;
                     Body first = bodies[a], second = bodies[b];
+                    bool block = first.blockDeepOverlap || second.blockDeepOverlap;
 #endif
-                    float depth = apply_contact(first, second, strength, stepTime);
+                    apply_contact(first, second, strength, stepTime, block);
                     bodies[a] = first;
                     bodies[b] = second;
                 }
@@ -1403,6 +1509,8 @@ void main()
                     bodies[b] = second;
                 }
             }
+            bool supported = false;
+            bool quiet = unchanged;
             [loop] for (uint actorIndex = 0; actorIndex < count; ++actorIndex)
                 if (bodies[actorIndex].mode == 2)
                 {
@@ -1425,10 +1533,40 @@ void main()
                         body.velocity = (body.position - stepP[actorIndex]) / stepTime;
                         body.angular = rotation_error(body.rotation, stepQ[actorIndex]) / stepTime;
                     }
+                    // A free drifting root must stay awake.
+                    float reach = body.boxHalf.x > 0.0 ? length(body.boxHalf) : body.radius + body.halfSegment;
+                    float spin = length(body.angular);
+                    float pointSpeed = length(body.velocity) + spin * reach;
+                    supported = supported || body.contact > 0.0;
+                    quiet = quiet && (body.parent >= 0 || body.contact > 0.0 || pointSpeed < 1e-5 * sizeScale);
+#if SSMT_PHYSICS_SELF_COLLISION
+                    if (trackRestPose)
+                    {
+                        // Opposing contacts can reverse velocity every step without
+                        // moving far. Bound the excursion of every point over the
+                        // entire quiet interval, including rotation about the center.
+                        uint refRow = restStart + 2u * actorIndex;
+                        if (restTime == 0.0)
+                        {
+                            State[refRow] = float4(body.position, 0.0);
+                            State[refRow+1u] = body.rotation;
+                        }
+                        else
+                        {
+                            float4 turn = multiply(body.rotation, conjugate(State[refRow+1u]));
+                            float chord = 2.0 * length(turn.xyz);
+                            float travel = distance(body.position, State[refRow].xyz) + chord * reach;
+                            quiet = quiet && travel < 0.002 * sizeScale && chord < 0.1;
+                        }
+                    }
+                    else
+#endif
+                        quiet = quiet && pointSpeed < 0.025 * sizeScale && spin < 0.75;
                     bodies[actorIndex] = body;
                 }
             if (passes > 0u)
             {
+                restTime = quiet && supported && recoveries == 0u ? min(sleepDelay, restTime + interval) : 0.0;
                 [loop] for (uint link = 0; link < linkCount; ++link)
                 {
                     uint row = linkStart + link * 2u;
@@ -1449,8 +1587,8 @@ void main()
             Body body = bodies[i];
             State[state] = float4(body.position, body.contact);
             State[state+1u] = body.rotation;
-            State[state+2u] = float4(body.velocity, body.radius);
-            State[state+3u] = float4(body.angular, 0.0);
+            State[state+2u] = float4(restTime >= sleepDelay ? 0.0 : body.velocity, body.radius);
+            State[state+3u] = float4(restTime >= sleepDelay ? 0.0 : body.angular, restTime);
             State[state+4u] = float4(axis_of(body), body.halfSegment);
             State[state+5u] = float4(body.contactForce, 0.0);
             if (hasTargets)
@@ -1463,7 +1601,7 @@ void main()
         if (hasTargets)
             State[historyStart] = float4(reset ? 1.0 : 0.0, rebase ? 1.0 : 0.0, limitedCount, steps);
         if (motionStateRow + 1u < stateRows)
-            State[motionStateRow+1u] = float4(jointPasses, recoveries, 0.0, 0.0);
+            State[motionStateRow+1u] = float4(jointPasses, recoveries, control.w, strength);
         State[0] = float4(control.x, control.y + 1.0, control.z, remainder);
         State[1] = float4(origin, enabled ? 1.0 : 0.0);
     }

@@ -85,6 +85,7 @@ class Capsule:
     box: RoundedBox | None = None
     allow_deep_overlap: bool = True
     compound: object | None = None
+    allow_self_deep_overlap: bool = False
 
     @property
     def sliding_friction(self) -> float:
@@ -171,8 +172,11 @@ class BonePhysics:
     @property
     def state_rows(self):
         count = len(self.capsules)
-        # Keep the former pair rows for diagnostics and the last animated targets.
-        return 2 + 6 * count + max(count * count, 1 + 2 * count) + count + 2
+        # Self-contact rest poses fit in the former pair table on larger rigs.
+        # Append them on small rigs without moving preview or diagnostic rows.
+        history = max(count * count, 1 + 2 * count)
+        extra = 2 * count if history < 1 + 4 * count and self.self_collision_pairs else 0
+        return 2 + 6 * count + history + count + 2 + extra
 
     def assets(self):
         if self.has_compounds and len(self.capsules) > MAX_COMPOUND_ACTORS:
@@ -271,7 +275,10 @@ class BonePhysics:
             rows[table] = (*rows[table][:3], self.preview_vertices_per_body)
         if pairs := self.self_collision_pairs:
             first = len(rows)
-            rows.extend((a, b, 0., 0.) for a, b in pairs)
+            for a, b in pairs:
+                # The former reserved zero also gives old pair records the safe default.
+                allow = self.capsules[a].allow_self_deep_overlap and self.capsules[b].allow_self_deep_overlap
+                rows.append((a, b, int(allow), 0.))
             rows.append((SELF_TAG, first, len(pairs), SELF_END_TAG))
         return np.asarray(rows, dtype="<f4").tobytes()
 
