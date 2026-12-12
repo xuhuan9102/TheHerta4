@@ -16,6 +16,7 @@ from .mesh_create_helper import MeshCreateHelper
 from .ssmt_import_helper import SSMTImportHelper
 from .submesh_json import SubmeshJson
 from .workspace_helper import WorkSpaceHelper
+from .zzmi_armature_support import BoneSupport, seam_contacts
 from .zzmi_skeleton import ZZMIBoneMapBuilder, ZZMISkeletonMergeHelper
 
 WORKSPACE_IMPORT_RIG_MARKER = "SSMT:WorkspaceImportRig"
@@ -34,6 +35,7 @@ class WorkspacePart:
     weights: np.ndarray
     palette: dict[int, np.ndarray]
     native_last_slot: int
+    skeleton_group: int | None = None
 
 
 def _load_part(identity: str, source: SubmeshJson) -> WorkspacePart:
@@ -113,20 +115,25 @@ def _load_part(identity: str, source: SubmeshJson) -> WorkspacePart:
         np.concatenate(indices, axis=1), np.concatenate(weights, axis=1),
         {slot: np.asarray(samples).mean(axis=0) for slot, samples in palette.items()},
         source.VGOffset + source.VGCount - 1,
+        source.JsonDict.get("SkeletonGroup"),
     )
 
 
 def _add_evidence(parts):
-    slots = sorted({slot for part in parts for slot in part.palette})
+    # Filter on the union of positive influences in this LOD. Slot numbers
+    # remain workspace-global, including holes reserved by other components.
+    slots = sorted({int(s) for part in parts for s in np.unique(part.indices[part.weights > 0])})
+    if not slots:
+        raise Fatal("所选 LOD 的 IB 没有正权重顶点")
     masses = np.zeros(len(slots))
     centroids = np.zeros((len(slots), 3))
     memberships = defaultdict(set)
     shared = {}
-    contacts = defaultdict(float)
+    connections = defaultdict(float)
     for part in parts:
         for slot in part.palette:
             memberships[slot].add(part.draw_ib)
-        indices = np.searchsorted(slots, part.indices)
+        indices = np.searchsorted(slots, np.where(part.weights > 0, part.indices, slots[0]))
         for column, weights in zip(indices.T, part.weights.T):
             np.add.at(masses, column, weights)
             np.add.at(centroids, column, part.positions * weights[:, None])
@@ -155,20 +162,12 @@ def _add_evidence(parts):
             edges = np.sort(np.column_stack((dominant[a[different]], dominant[b[different]])), axis=1)
             edges, count = np.unique(edges, axis=0, return_counts=True)
             for (a, b), contribution in zip(edges, count):
-                contacts[int(a), int(b)] += contribution * .025
+                connections[int(a), int(b)] += contribution * .025
 
-    # A slot omitted by every IB's indices has no location evidence. Use the
-    # support center of its IB so it still exists under its original global ID.
-    ib_positions = defaultdict(list)
-    for part in parts:
-        ib_positions[part.draw_ib].append(part.positions)
-    for index, slot in enumerate(slots):
-        if masses[index] > 0:
-            centroids[index] /= masses[index]
-        else:
-            points = [rows for ib in sorted(memberships[slot]) for rows in ib_positions[ib]]
-            centroids[index] = np.concatenate(points).mean(axis=0)
-    return slots, masses, centroids, memberships, shared, contacts
+    centroids /= masses[:, None]
+    for key, evidence in shared.items():
+        connections[key] += evidence[3]
+    return slots, masses, centroids, memberships, shared, connections
 
 
 def _find_mirrors(centers, masses, memberships, slots, middle, height):
@@ -229,6 +228,52 @@ def _symmetry_plane(positions, centers, masses, memberships, slots, height):
     if len(mirrors) < 4:
         return box_center, _find_mirrors(centers, masses, memberships, slots, box_center, height)
     return plane, mirrors
+
+
+def _find_spine(positions, centers, masses, body_slots, mirrors, connections, middle, height):
+    """Trace the weighted midline from the pelvis, leaving clothing on its own branches."""
+    depth = np.median(positions[:, 1])
+    origin = np.array([middle, depth, positions[:, 2].min()])
+    local = (centers - origin) / height
+    # The upper torso can continue into another IB. Only the root needs to
+    # be in the main IB, since every subsequent step must have a real edge.
+    candidates = [
+        i for i in np.flatnonzero(masses > 0) if i not in mirrors and abs(local[i, 0]) < .025
+        and abs(local[i, 1]) < .085 and .46 < local[i, 2] < 1.10
+    ]
+    # The body IB usually ends at the neck. Prefer a well-connected pelvis
+    # near 60% of that span over an isolated centerline accessory.
+    support = np.zeros(len(centers))
+    for (a, b), weight in connections.items():
+        support[a] += weight
+        support[b] += weight
+
+    def root_cost(i):
+        x, y, z = local[i]
+        return (x / .025)**2 + (y / .065)**2 + ((z - .58) / .08)**2 - .35 * np.log1p(support[i])
+
+    roots = [i for i in candidates if i in body_slots]
+    root = min(roots, key=root_cost) if roots else max(body_slots, key=lambda i: (support[i], masses[i]))
+    mate = mirrors.pop(root, None)
+    if mate is not None:
+        del mirrors[mate]
+    spine = [root]
+    while roots and local[spine[-1], 2] < .93:
+        parent = spine[-1]
+        options = []
+        for child in candidates:
+            dx, dy, dz = local[child] - local[parent]
+            if not .012 < dz < .22 or abs(dy) > .065:
+                continue
+            key = tuple(sorted((parent, child)))
+            overlap = connections.get(key, 0.)
+            if overlap > .005 * max(masses[parent], masses[child]):
+                score = overlap / (1 + (dy / .04)**2 + (dx / .02)**2)
+                options.append((score, child))
+        if not options:
+            break
+        spine.append(max(options)[1])
+    return spine
 
 
 def _find_limb_chains(positions, centers, masses, spine, mirrors, shared, middle, height):
@@ -307,94 +352,105 @@ def _find_limb_chains(positions, centers, masses, spine, mirrors, shared, middle
     return arm, leg
 
 
-def _layout_hierarchy(centers, masses, spine, mirrors, shared, contacts, middle, height, slot_ibs, limbs=()):
-    representative = [min(i, mirrors.get(i, i)) for i in range(len(centers))]
-    adjacency = defaultdict(dict)
+def _supported_limb(chain, mirrors, masses, shared):
+    """Do not lock a geometric landmark into the hierarchy without bilateral support."""
+    for a, b in pairwise(chain):
+        for parent, child in ((a, b), (mirrors.get(a, a), mirrors[b])):
+            edge = shared.get(tuple(sorted((parent, child))))
+            if edge is None or edge[3] < .01 * min(masses[parent], masses[child]):
+                return []
+    return chain
 
-    def link(a, b, cost):
-        a, b = representative[a], representative[b]
-        if a != b and cost < adjacency[a].get(b, float("inf")):
-            adjacency[a][b] = adjacency[b][a] = cost
 
-    for a, b in shared.keys() | contacts.keys():
-        overlap = shared[a, b][3] if (a, b) in shared else 0
-        overlap += contacts.get((a, b), 0)
-        strength = overlap / max((masses[a] * masses[b]) ** .5, 1)
-        distance = np.linalg.norm(centers[a] - centers[b])
-        link(a, b, (distance + .012 * height) / (.08 + min(strength, 1) ** .5))
-
-    ib_slots = defaultdict(list)
-    for index, draw_ibs in enumerate(slot_ibs):
-        for draw_ib in draw_ibs:
-            ib_slots[draw_ib].append(index)
-    for local in ib_slots.values():
-        tree = KDTree(len(local))
-        for index in local:
-            tree.insert(centers[index], index)
-        tree.balance()
-        for index in local:
-            for _, other, distance in tree.find_n(centers[index], min(len(local), 7)):
-                link(index, other, 4.5 * (distance + .024 * height))
-
-    parents = {child: parent for parent, child in pairwise(spine)}
-    parents[spine[0]] = None
-    distances = dict.fromkeys(spine, 0.0)
-    for chain in limbs:
+def _layout_hierarchy(evidence, masses, spine, mirrors, connections, shared, slot_ibs, middle, limbs=()):
+    """Trace supported paths first. Attach each disconnected region only once."""
+    centers, height = evidence.centers, evidence.height
+    parents = {spine[0]: None}
+    for chain in (spine, *limbs):
         for parent, child in pairwise(chain):
-            a, b = representative[parent], representative[child]
-            parents[b] = a
-            distances[b] = 0.0
-    anchors = tuple(sorted(distances))
-    anchor_points = centers.copy()
-    anchor_points[spine, 0] = middle
-    anchor_points[spine, 1] = np.median(centers[spine, 1])
-    unattached = set(representative) - distances.keys()
-    median_mass = max(1., np.median(masses[masses > 0]))
+            parents[child] = parent
+            if child in mirrors:
+                parents[mirrors[child]] = mirrors.get(parent, parent)
 
-    # Join a separate weighted region once at a supported root. A hair tip
-    # should stay in its hair chain even if it is nearer the sleeve.
-    attachments = {}
-    for child in unattached:
-        allowed = [
-            parent for parent in anchors
-            if child not in mirrors or parent in mirrors or parent in spine
-        ]
-        parent = min(allowed, key=lambda i: np.linalg.norm(centers[child] - anchor_points[i]))
-        gap = np.linalg.norm(centers[child] - anchor_points[parent])
-        support = np.log1p(masses[child] / median_mass)
-        attachments[child] = ((gap + .06 * height) / (1 + .45 * support), parent)
+    # Only weight transitions and mesh edges belong in this graph. Nearest
+    # neighbours can jump across fingers, folded ribbons or clothing.
+    lateral = (centers[:, 0] - middle) / height
+    sides = np.where(np.abs(lateral) > .018, np.sign(lateral), 0)
+    sides[spine] = 0
+    adjacency = defaultdict(dict)
+    edges = list(connections)
+    for (a, b), factor in zip(edges, evidence.edge_factors(edges, shared)):
+        overlap = connections[a, b]
+        if sides[a] * sides[b] < 0 or mirrors.get(a) == b:
+            continue
+        distance = np.linalg.norm(centers[a] - centers[b]) / height
+        # Balance absolute overlap with the fraction of each bone's support.
+        strength = overlap / max(masses[a] * masses[b], 1.)**.25
+        adjacency[a][b] = adjacency[b][a] = factor * (1 + distance / .18) / np.sqrt(strength)
 
-    pending = [(0., root) for root in sorted(distances)]
-    while pending or unattached:
-        if not pending:
-            root = min(unattached, key=lambda i: (attachments[i][0], i))
-            distances[root], parents[root] = attachments[root]
-            heappush(pending, (distances[root], root))
-            unattached.remove(root)
+    def grow(seeds):
+        pending = [(0., root) for root in sorted(seeds)]
+        distances = dict.fromkeys(seeds, 0.)
         while pending:
-            distance, current = heappop(pending)
-            if distance != distances[current]:
+            distance, parent = heappop(pending)
+            if distance != distances[parent]:
                 continue
-            for child, cost in adjacency[current].items():
-                if (
-                    child in mirrors and current not in mirrors and current not in spine
-                    and abs(centers[current, 0] - middle) > height * .009
-                ):
-                    continue
-                new_distance = distance + cost
-                if new_distance < distances.get(child, float("inf")):
-                    distances[child] = new_distance
-                    parents[child] = current
-                    unattached.discard(child)
-                    heappush(pending, (new_distance, child))
+            for child, cost in adjacency[parent].items():
+                # Average only corresponding edges that actually exist.
+                # Folding mirrors into one node can invent a parent on the
+                # other side when there is only one sleeve or helper.
+                if child in mirrors and (parent in mirrors or parent in spine):
+                    mate = mirrors.get(parent, parent)
+                    opposite = adjacency[mate].get(mirrors[child])
+                    if opposite is not None:
+                        cost = .5 * (cost + opposite)
+                candidate = distance + cost
+                if candidate < distances.get(child, np.inf):
+                    distances[child] = candidate
+                    parents[child] = parent
+                    heappush(pending, (candidate, child))
+        return list(distances)
 
-    result = {}
-    for index, rep in enumerate(representative):
-        parent = parents[rep]
-        if parent in mirrors and (centers[index, 0] - middle) * (centers[parent, 0] - middle) < 0:
-            parent = mirrors[parent]
-        result[index] = parent
-    return result
+    landmarks = list(parents)
+    anchors = grow(landmarks)
+    # Spatial fallback is restricted to separate regions. Prefer a substantial
+    # anchor on the same side, e.g. the head rather than a nearby hair tip.
+    scale = max(1., np.median(masses[masses > 0]))
+    support = 1 + .35 * np.log1p(masses / scale)
+    support[landmarks] += .6
+    gaps = np.full(len(centers), np.inf)
+    nearest = np.zeros(len(centers), dtype=int)
+    aligned = np.zeros(len(centers), dtype=bool)
+    bridges = {}
+    remaining = np.ones(len(centers), dtype=bool)
+    while anchors:
+        remaining[anchors] = False
+        indices = np.flatnonzero(remaining)
+        if not len(indices):
+            break
+        for start in range(0, len(anchors), 64):
+            values, best, continuation = evidence.attachment_scores(
+                np.array(anchors[start:start + 64]), indices, sides, support, slot_ibs,
+            )
+            better = values < gaps[indices]
+            nearest[indices[better]] = best[better]
+            aligned[indices[better]] = continuation[better]
+            gaps[indices[better]] = values[better]
+        root = int(indices[np.argmin(gaps[indices] / support[indices])])
+        parent = int(nearest[root])
+        # A remote prop has no credible local joint. Keep it out of the
+        # character's deforming branches while preserving a single rig root.
+        if np.linalg.norm(centers[parent] - centers[root]) > .25 * height:
+            parent = spine[0]
+        elif aligned[root]:
+            bridges[root] = parent
+        parents[root] = parent
+        anchors = grow([root])
+    # A corrected middle segment can expose the next link at the hem.
+    for _ in range(2):
+        if not evidence.refine_chains(parents, adjacency, set(landmarks), masses):
+            break
+    return parents, bridges
 
 
 def _estimated_joint(prior, parent_slot, slot, part_lookup, height):
@@ -441,7 +497,7 @@ def _split_elbow_landmark(arm, leg, mirrors, centers, masses, shared, parts, slo
             t = offsets @ axis / length_sq
             radial = np.linalg.norm(offsets - t[:, None] * axis, axis=1)
             mask = (t > .51) & (t < .85) & (radial < .04 * height)
-            indices = np.searchsorted(slots, part.indices[mask])
+            indices = np.searchsorted(slots, np.where(part.weights[mask] > 0, part.indices[mask], slots[0]))
             downstream[side] += np.bincount(
                 indices.ravel(), part.weights[mask].ravel(), minlength=len(slots),
             )
@@ -480,7 +536,7 @@ def _upper_arm_helpers(parts, slots, heads, parents, arm, mirrors, height):
     total = np.zeros(len(slots))
     proximal = np.zeros((2, len(slots)))
     for part in parts:
-        indices = np.searchsorted(slots, part.indices)
+        indices = np.searchsorted(slots, np.where(part.weights > 0, part.indices, slots[0]))
         weights = part.weights
         total += np.bincount(indices.ravel(), weights.ravel(), minlength=len(slots))
         for side, (upper, lower, _, _) in enumerate(by_side):
@@ -513,9 +569,7 @@ def _upper_arm_helpers(parts, slots, heads, parents, arm, mirrors, height):
 
 
 def reconstruct_bones(parts: list[WorkspacePart]):
-    slots, masses, centers, memberships, shared, contacts = _add_evidence(parts)
-    if not np.any(masses > 0):
-        raise Fatal("所选 LOD 的 IB 没有正权重顶点")
+    slots, masses, centers, memberships, shared, connections = _add_evidence(parts)
     by_ib = defaultdict(list)
     part_lookup = defaultdict(list)
     for part in parts:
@@ -523,36 +577,54 @@ def reconstruct_bones(parts: list[WorkspacePart]):
         for slot in part.palette:
             part_lookup[slot].append(part)
     geometry = {ib: np.concatenate(rows) for ib, rows in by_ib.items()}
-    body = max(geometry, key=lambda ib: np.ptp(geometry[ib][:, 2]))
+    # A tall rigid prop must not define the character's height or midline.
+    active = defaultdict(list)
+    for i, slot in enumerate(slots):
+        if masses[i] > 0:
+            for ib in memberships[slot]:
+                active[ib].append(i)
+    body = max(sorted(active), key=lambda ib: np.ptp(geometry[ib][:, 2]) * np.sqrt(np.log1p(len(active[ib]))))
     positions = geometry[body]
-    low, high = positions.min(axis=0), positions.max(axis=0)
-    height = float(high[2] - low[2])
+    body_ibs = {body}
+    if np.ptp(positions[:, 0]) < .4 * np.ptp(positions[:, 2]):
+        # A lower-body or long hair IB can be taller than the torso. Include
+        # the adjoining IBs only if they actually share merged bone slots.
+        for ibs in memberships.values():
+            if body in ibs:
+                body_ibs.update(ibs)
+        positions = np.concatenate([geometry[ib] for ib in sorted(body_ibs)])
+    height = float(np.ptp(positions[:, 2]))
     if height < 1e-5:
         raise Fatal("工作区网格没有可用于推断骨架的高度")
     middle, mirrors = _symmetry_plane(positions, centers, masses, memberships, slots, height)
-    pelvis = low[2] + height * .53
-    spine = [i for i, slot in enumerate(slots) if i not in mirrors
-             and body in memberships[slot] and masses[i] > 0
-             and abs(centers[i, 0] - middle) < .018 * height and centers[i, 2] > pelvis]
-    spine.sort(key=lambda i: centers[i, 2])
-    if not spine:
-        spine = [int(np.argmin(np.linalg.norm(centers - [middle, centers[:, 1].mean(), pelvis], axis=1)))]
-        mate = mirrors.pop(spine[0], None)
-        if mate is not None:
-            del mirrors[mate]
+    spine = _find_spine(positions, centers, masses, active[body], mirrors, connections, middle, height)
     arm, leg = _find_limb_chains(positions, centers, masses, spine, mirrors, shared, middle, height)
     arm = _split_elbow_landmark(arm, leg, mirrors, centers, masses, shared, parts, slots, height)
-    # Fold both sides into the same graph paths. Auxiliary bones may branch
-    # from a landmark, but cannot become parents between those landmarks.
-    limbs = [chain for chain in (arm, leg) if chain]
-    parents = _layout_hierarchy(
-        centers, masses, spine, mirrors, shared, contacts, middle, height,
-        [memberships[slot] for slot in slots], limbs,
+    shoulders = _supported_limb(arm[:3], mirrors, masses, shared)
+    arm = _supported_limb(arm, mirrors, masses, shared)
+    leg = _supported_limb(leg, mirrors, masses, shared)
+    limbs = [chain for chain in (arm or shoulders, leg) if chain]
+    evidence = BoneSupport.from_parts(parts, slots, centers, height)
+    for key, count in seam_contacts(parts, slots, height):
+        connections.setdefault(key, .025 * count)
+    parents, bridges = _layout_hierarchy(
+        evidence, masses, spine, mirrors, connections, shared, [memberships[s] for s in slots], middle, limbs,
     )
 
     heads = centers.copy()
+
     def estimate(index, parent):
-        edge = shared.get(tuple(sorted((index, parent))))
+        key = tuple(sorted((index, parent)))
+        if bridges.get(index) == parent:
+            # Place a broken strand's joint at the meeting point of the two boxes.
+            a, b = evidence.radii[[parent, index], 0]
+            prior = centers[parent] + (centers[index] - centers[parent]) * a / (a + b)
+            return _estimated_joint(prior, slots[parent], slots[index], part_lookup, height)
+        if key not in connections:
+            # Do not stretch a detached part's bone back toward a distant parent.
+            offset = centers[parent] - centers[index]
+            return centers[index] + offset * min(.36, .025 * height / max(np.linalg.norm(offset), 1e-9))
+        edge = shared.get(key)
         prior = edge[:3] / edge[3] if edge is not None else .64 * centers[index] + .36 * centers[parent]
         return _estimated_joint(prior, slots[parent], slots[index], part_lookup, height)
 
@@ -598,7 +670,13 @@ def reconstruct_bones(parts: list[WorkspacePart]):
     for index, parent in _upper_arm_helpers(parts, slots, heads, parents, arm, mirrors, height).items():
         parents[index] = parent
         heads[index] = estimate(index, parent)
-    for left, right in mirrors.items():
+    # Asymmetric clothing can leave only one side with an additional helper.
+    # Averaging its endpoints with the other side would move both off-joint.
+    paired = {
+        left: right for left, right in mirrors.items()
+        if parents[right] == mirrors.get(parents[left], parents[left])
+    }
+    for left, right in paired.items():
         if centers[left, 0] > middle:
             point = (heads[left] + [-heads[right, 0] + 2 * middle, *heads[right, 1:]]) / 2
             heads[left] = point
@@ -607,7 +685,7 @@ def reconstruct_bones(parts: list[WorkspacePart]):
     tails = heads.copy()
     children = defaultdict(list)
     for index, parent in parents.items():
-        if parent is not None:
+        if parent is not None and (bridges.get(index) == parent or tuple(sorted((index, parent))) in connections):
             children[parent].append(index)
     leading = dict(pairwise(spine))
     for chain in limbs:
@@ -633,7 +711,7 @@ def reconstruct_bones(parts: list[WorkspacePart]):
         if length < height * .002:
             direction = np.array([0., 0., height * .009])
         tails[index] += direction
-    for left, right in mirrors.items():
+    for left, right in paired.items():
         if centers[left, 0] > middle:
             point = (tails[left] + [-tails[right, 0] + 2 * middle, *tails[right, 1:]]) / 2
             if np.linalg.norm(point - heads[left]) < height * .002:
