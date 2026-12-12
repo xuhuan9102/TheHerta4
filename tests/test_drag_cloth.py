@@ -83,6 +83,25 @@ def fixture(two=True, dense=False, open_ends=False):
     )
 
 
+def layered_fixture(kind):
+    # Equal-height inner and outer tubes. Joining both rims produces a
+    # watertight shell with no boundary edges, even after welding UV seams.
+    capped = kind == "capped"
+    p, n, f = cylinder(-.12, .061, rings=16, sides=16, cap_top=capped, cap_bottom=capped)
+    if not capped:
+        inside, inward, lining = cylinder(-.12, .055, rings=16, sides=16, cap_bottom=False)
+        f = np.vstack([f, lining[:, ::-1]+len(p)])
+        if kind == "joined":
+            i = np.r_[0:16, 240:256]
+            j = i - i%16 + (i+1)%16
+            f = np.vstack([f, np.c_[i, j, i+len(p)], np.c_[j, j+len(p), i+len(p)]]).astype("<u4")
+        p, n = np.vstack([p, inside]), np.vstack([n, -inward])
+    body, normals, faces = cylinder(-.12, .05, height=1.1, cap_top=True)
+    faces += len(p)
+    names = np.array(["Stocking0"]*len(f)+["Body"]*len(faces), object)
+    return np.vstack([p, body]), np.vstack([n, normals]), np.vstack([f, faces]), names, f, faces
+
+
 class GarmentGeometryTests(unittest.TestCase):
     def test_short_skin_mix_is_continuous_across_the_connected_centre(self):
         _load_drag_module()
@@ -131,6 +150,47 @@ class GarmentGeometryTests(unittest.TestCase):
         )
         np.testing.assert_allclose(field, p[:, 2], atol=1e-6)
         self.assertTrue(np.isfinite(field).all())
+
+    def test_nested_collider_uses_outer_cut_and_preserves_live_edge_weights(self):
+        proxy = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy_core")
+        inner, _, fi = cylinder(0, .04, rings=10, cap_bottom=False)
+        outer, _, fo = cylinder(.001, .05, rings=10, cap_bottom=False)
+        body = np.concatenate([inner[fi], outer[fo]])
+        guide = proxy.BodySections(body, inner, .01, .99, 32)
+        theta = np.arange(32)*2*np.pi/32
+        for level, (ids, weights, _) in zip(guide.heights, guide.cuts):
+            self.assertGreaterEqual(ids.min(), fi.size)
+            bound = (body.reshape(-1, 3)[ids]*weights[:, :, None]).sum(1)
+            expected = guide.points(np.full(32, level), theta, 0.)
+            np.testing.assert_allclose(bound, expected, atol=1e-6)
+
+    def test_small_isolated_contour_at_a_fork_does_not_steal_the_leg(self):
+        proxy = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy_core")
+        leg, _, main = cylinder(-.09, .075, height=1.1)
+        small, _, detail = cylinder(.01, .005, height=.04)
+        body = np.vstack([leg[main], small[detail] + [0, 0, .48]])
+        # The garment centre approaches the narrow gap between both legs.
+        garment, _, _ = cylinder(0, .09, height=1)
+        guide = proxy.BodySections(body, garment, .1, .9, 32)
+        np.testing.assert_allclose(guide.centers[:, 0], -.09, atol=1e-5)
+        self.assertGreater(float(guide.radii.min()), .065)
+
+    def test_proxy_rims_prefer_openings_then_oriented_bounds_across_split_seams(self):
+        paths = importlib.import_module("_ssmt_root.blueprint.drag_cloth_path")
+        for kind in ("open", "joined", "capped"):
+            positions, _, _, _, faces, _ = layered_fixture(kind)
+            # Horizontal sleeve with separate vertices at every triangle.
+            points = positions[faces.ravel()][:, [2, 1, 0]]
+            separate = np.arange(len(points)).reshape(-1, 3)
+            for direction in ("NEGATIVE", "POSITIVE"):
+                path, opened, layered = paths.proxy_path(points, separate, direction)
+                self.assertEqual(opened, kind == "open")
+                self.assertEqual(layered, kind == "open")
+                np.testing.assert_allclose(path[:, 0], [1, .25] if direction == "NEGATIVE" else [0, .75])
+                suggestion = paths.suggest_path(points, separate, path[0], direction, proxy=True)
+                np.testing.assert_allclose(suggestion, path, atol=1e-6)
+                nearest = paths.suggest_path(points, separate, path[0], "AUTO", proxy=True)
+                np.testing.assert_allclose(nearest, path, atol=1e-6)
 
     def test_proxy_render_track_limits_spikes_without_splitting_the_seam(self):
         proxy = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy")
@@ -2862,43 +2922,225 @@ RWBuffer<float4> Result : register(u0);
                     node, temp, sections, comp, "unit", clothes, body, self.mod._blender_object_key,
                 )
 
+    def prepare_proxy(self, root, limb_slide=False, travel=.2, both=False, **kwargs):
+        node, sections, comp = self.prepare(root, bake=False, **kwargs)
+        settings = node._collect_enabled_zone_entries()[0][1].ssmt_drag_zone
+        if not both:
+            settings.include_objects = settings.include_objects[:1]
+        settings.cloth_proxy_enabled = True
+        settings.cloth_limb_slide = limb_slide
+        node.cloth_surface_gap_mm = 2.5
+        start, end = np.eye(4), np.eye(4)
+        start[:3, 3] = (-.12, 0, 1)
+        end[:3, 3] = (-.12, 0, 1 - travel)
+        settings.cloth_path_start = types.SimpleNamespace(matrix_world=start)
+        settings.cloth_path_end = types.SimpleNamespace(matrix_world=end)
+        node._get_reference_matrix_inv = lambda _comp: None
+        node._get_export_space_matrix = lambda: None
+        node._get_non_mirror_mirror = lambda: None
+        clothes, body = node._cloth_object_names(required=True)
+        comp["cloth"] = self.exporter.bake_component(
+            node, str(root), sections, comp, "unit", clothes, body, self.mod._blender_object_key,
+        )
+        return node, sections, comp
+
     def test_single_mesh_proxy_exports_with_full_arrow_in_both_modes(self):
+        proxy = importlib.import_module("_ssmt_root.blueprint.drag_cloth_proxy_core")
         for limb_slide in (False, True):
             with self.subTest(limb_slide=limb_slide), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
-                node, sections, comp = self.prepare(root, bake=False)
+                with patch.object(proxy.SleeveSolver, "advance", side_effect=AssertionError("offline solve")):
+                    node, sections, comp = self.prepare_proxy(root, limb_slide, budget=160)
+                node._emit_sections(sections, [comp], "unit")
+                directory = root / comp["cloth"]["directory"] / "g0"
+                self.assertFalse((directory / "proxy_track.buf").exists())
+                self.assertNotIn("PROXY_SAMPLES", (directory / "proxy_apply.hlsl").read_text("utf8"))
+                self.assertIn("#define PROXY_COUNT 160", (directory / "proxy_solve.hlsl").read_text("utf8"))
+                data = comp["cloth"]["garments"][0]
+                self.assertEqual(data["proxy_slide"], limb_slide)
+                np.testing.assert_allclose(data["control_axes"][0], (0, 0, -1, .2))
+                self.assertAlmostEqual(float(data["config"][2, 2]), .0025)
+                for slot in (1, 2):
+                    sim = sections[f"[CommandListSSMTClothG0Simulate_s{slot}_abc123_unit]"]
+                    self.assertIn("ProxySolve", sim[-2])
+                    self.assertIn("Apply", sim[-1])
+                self.assertFalse(any("Exterior_s" in line for line in sections["[" + comp["cloth_bind"] + "]"]))
+
+    @unittest.skipUnless(sys.platform == "win32", "D3D11 execution requires Windows")
+    def test_live_proxy_full_travel_reverse_stop_and_body_morph(self):
+        from tools.check_drag_cloth import GeneratedCloth
+
+        for slide in (False, True):
+            with self.subTest(slide=slide), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                node, sections, comp = self.prepare_proxy(root, slide, extra=True, self_collision=slide)
+                node._emit_sections(sections, [comp], "unit")
+                data = comp["cloth"]["garments"][0]
+                r = GeneratedCloth(root, sections, comp)
+                try:
+                    r.prepare_identity()
+                    r.force_full_solver = False
+                    source = r.native.copy().view("<f4").reshape(-1, 12)
+                    rows = data["proxy_rows"]
+                    top = rows[source[rows, 2] > .99]
+                    bottom = rows[source[rows, 2] < .01]
+                    other = data["map"] == 0xFFFFFFFF
+
+                    def drag(y, held=True, slot=1):
+                        output = r.frame(y, held, int(top[0]), slot=slot,
+                                         camera_basis=[[1, 0, 0], [0, 0, -1]])
+                        points = output.copy().view("<f4").reshape(-1, 12)
+                        self.assertTrue(np.isfinite(points).all())
+                        np.testing.assert_array_equal(points[:, 9:], source[:, 9:])
+                        return points
+
+                    np.testing.assert_array_equal(drag(600), source)
+                    first = drag(654)
+                    np.testing.assert_allclose(first[top, 2], .95, atol=.002)
+                    full = drag(816)
+                    np.testing.assert_allclose(full[top, 2], .8, atol=.002)
+                    np.testing.assert_allclose(full[bottom, 2], -.2 if slide else 0, atol=.002)
+                    np.testing.assert_array_equal(full[other], source[other])
+                    np.testing.assert_allclose(drag(816), full, atol=2e-6)
+                    np.testing.assert_allclose(drag(816, slot=2)[top, 2], .8, atol=.002)
+                    reverse = drag(654)
+                    np.testing.assert_allclose(reverse[top, 2], .95, atol=.002)
+                    # At identical travel, inertia retains a different shape
+                    # after a sudden reversal. An interpolated track cannot.
+                    self.assertGreater(np.max(abs(reverse[rows, :3] - first[rows, :3])), 1e-5)
+                    parked = drag(654, False)
+                    np.testing.assert_allclose(parked, reverse, atol=2e-6)
+                    # A body-only morph transports the moving strip. Outside
+                    # that strip a compression grab must keep native skinning.
+                    changed = source.copy()
+                    body = np.unique(data["proxy_body"][:, :, :, 0].view("<u4"))
+                    changed[body, 0] += .012
+                    r.external(comp["cloth"]["dynamic_bind"], changed, 48, flags=1)
+                    r.external("ResourceZZRedirectSO_G3_s1", changed, 48, flags=25)
+                    r.capture_skin_inputs()
+                    moved = drag(654, False)
+                    driven = rows if slide else rows[source[rows, 2] > .85]
+                    np.testing.assert_allclose(moved[driven, :3], parked[driven, :3] + [.012,0,0], atol=3e-5)
+                    if not slide:
+                        fixed = rows[source[rows, 2] < .7]
+                        np.testing.assert_allclose(moved[fixed, :3], source[fixed, :3], atol=1e-6)
+                        np.testing.assert_allclose(full[fixed, :3], source[fixed, :3], atol=1e-6)
+                    r.variables["$ssmtcloth_unit_reset"] += 1
+                    np.testing.assert_array_equal(drag(654, False), changed)
+                finally:
+                    r.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "D3D11 execution requires Windows")
+    def test_live_proxy_consumes_the_first_qualified_gesture_and_keeps_ring_order(self):
+        from tools.check_drag_cloth import GeneratedCloth
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            node, sections, comp = self.prepare_proxy(root, travel=.92, dense=True, both=True)
+            node._emit_sections(sections, [comp], "unit")
+            r = GeneratedCloth(root, sections, comp)
+            try:
+                r.prepare_identity()
+                r.force_full_solver = False
+                r.variables["$ssmtcloth_unit_abc123_activated"] = 0
+                def pull(pixels):
+                    result = r.frame(600+pixels, True, 555, camera_basis=[[1,0,0], [0,0,-1]],
+                                     route_gesture=True)
+                    return result.copy().view("<f4").reshape(-1, 10)[:576, :3].reshape(24, 24, 3)
+
+                start = pull(0)
+                np.testing.assert_array_equal(pull(4), start)
+                first = pull(12)
+                self.assertEqual(r.variables["$ssmtcloth_unit_abc123_proxy_grab"], 1)
+                self.assertEqual(r.variables["$ssmtcloth_unit_abc123_intent"], 2)
+                np.testing.assert_allclose(first[-1, :, 2], 1 - 12/1080, atol=.001)
+                for pixels in (148, 593, 994, 480, 34):
+                    display = pull(pixels)
+                    np.testing.assert_allclose(display[-1, :, 2], max(.08, 1 - pixels/1080), atol=.001)
+                    self.assertGreater(float(np.diff(display[:, :, 2], axis=0).min()), 0)
+            finally:
+                r.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "D3D11 execution requires Windows")
+    def test_layered_and_closed_proxy_without_an_arrow_pulls_from_either_side(self):
+        from tools.check_drag_cloth import GeneratedCloth
+
+        for kind, up in (("open", False), ("joined", False), ("joined", True), ("capped", True)):
+            with self.subTest(kind=kind, up=up), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                with patch(__name__ + ".fixture", return_value=layered_fixture(kind)):
+                    node, sections, comp = self.prepare(root, bake=False, prefix=3)
                 settings = node._collect_enabled_zone_entries()[0][1].ssmt_drag_zone
-                settings.include_objects = settings.include_objects[:1]
+                settings.cloth_direction = "POSITIVE" if up else "AUTO"
                 settings.cloth_proxy_enabled = True
-                settings.cloth_limb_slide = limb_slide
-                node.cloth_surface_gap_mm = 2.5
-                start, end = np.eye(4), np.eye(4)
-                start[:3, 3] = (-.12, 0, 1)
-                end[:3, 3] = (-.12, 0, .8)
-                settings.cloth_path_start = types.SimpleNamespace(matrix_world=start)
-                settings.cloth_path_end = types.SimpleNamespace(matrix_world=end)
-                node._get_reference_matrix_inv = lambda _comp: None
-                node._get_export_space_matrix = lambda: None
-                node._get_non_mirror_mirror = lambda: None
                 clothes, body = node._cloth_object_names(required=True)
-                with patch.object(
-                    self.exporter, "bake_limb_track",
-                    return_value=(np.arange(3, dtype="<u4"), np.zeros((17, 3, 4, 4), "<f4")),
-                ) as bake_track:
+                with patch.object(self.exporter, "bake_garments", side_effect=AssertionError("requires open mesh")):
                     comp["cloth"] = self.exporter.bake_component(
                         node, temp, sections, comp, "unit", clothes, body, self.mod._blender_object_key,
                     )
+                data, = comp["cloth"]["garments"]
+                self.assertEqual(data["proxy_opening"], kind == "open")
+                self.assertEqual(len(data["proxy_nodes"]), 1)
                 node._emit_sections(sections, [comp], "unit")
-                directory = root / comp["cloth"]["directory"] / "g0"
-                shader = directory / "proxy_apply.hlsl"
-                lines = sections["[CustomShaderSSMTClothG0Apply_s1_abc123_unit]"]
-                self.assertEqual(lines[0], "cs = " + shader.relative_to(root).as_posix())
-                self.assertIn("#define PROXY_SAMPLES 17", shader.read_text("utf8"))
-                axes = np.fromfile(directory / "control_axes.buf", "<f4").reshape(-1, 4)
-                np.testing.assert_allclose(axes[0], (0, 0, -1, .2))
-                self.assertEqual(bake_track.call_args.kwargs["surface_gap"], .0025)
-                cfg = np.fromfile(directory / "config.buf", "<f4").reshape(-1, 4)
-                self.assertAlmostEqual(float(cfg[2, 2]), .0025)
+                r = GeneratedCloth(root, sections, comp)
+                try:
+                    r.prepare_identity()
+                    r.force_full_solver = False
+                    # Start on the lining or a closed cap. No opening vertex
+                    # needs to be under the cursor.
+                    hit = 3 + (256 if kind == "capped" else 320)
+                    for pixels in (0, 400, 843, 400):
+                        result = r.frame(600+pixels, True, hit, camera_basis=[[1,0,0], [0,0,1 if up else -1]])
+                        points = result.copy().view("<f4").reshape(-1, 10)
+                        native = r.native.copy().view("<f4").reshape(-1, 10)
+                        untouched = data["map"] == 0xFFFFFFFF
+                        np.testing.assert_array_equal(points[untouched], native[untouched])
+                        display = points[data["proxy_rows"]]
+                        amount = min(pixels/1080, .78)
+                        np.testing.assert_allclose(display[0 if up else 240, 2], amount if up else 1-amount, atol=.001)
+                        if kind == "capped":
+                            np.testing.assert_allclose(display[256, :3], [-.12, 0, amount], atol=.001)
+                        else:
+                            outer, inner = display.reshape(2, 256, 10)
+                            depth = np.linalg.norm(outer[:, :3]-inner[:, :3], axis=1)
+                            np.testing.assert_allclose(depth, .006, atol=.0002)
+                            self.assertLess(np.max((outer[:, 3:6]*inner[:, 3:6]).sum(1)), -.9)
+                finally:
+                    r.close()
+
+    @unittest.skipUnless(sys.platform == "win32", "D3D11 execution requires Windows")
+    def test_opposite_grabs_on_closed_lining_share_a_single_bounded_span(self):
+        from tools.check_drag_cloth import GeneratedCloth
+
+        with tempfile.TemporaryDirectory() as temp:
+            with patch(__name__ + ".fixture", return_value=layered_fixture("joined")):
+                node, sections, comp = self.prepare(
+                    Path(temp), bake=False, directions=("NEGATIVE", "POSITIVE"),
+                )
+            for _, entry in node._collect_enabled_zone_entries():
+                entry.ssmt_drag_zone.cloth_proxy_enabled = True
+            clothes, body = node._cloth_object_names(required=True)
+            comp["cloth"] = self.exporter.bake_component(
+                node, temp, sections, comp, "unit", clothes, body, self.mod._blender_object_key,
+            )
+            node._emit_sections(sections, [comp], "unit")
+            r = GeneratedCloth(temp, sections, comp)
+            try:
+                r.prepare_identity()
+                r.force_full_solver = False
+                def edges(pixels, zone, held=True):
+                    output = r.frame(600+pixels, held, 244 if zone == 0 else 1, zone=zone,
+                                     camera_basis=[[1,0,0], [0,0,-1]])
+                    return output.copy().view("<f4").reshape(-1,10)[[0,240], 2]
+
+                edges(0, 0)
+                np.testing.assert_allclose(edges(270, 0), [0, .75], atol=.001)
+                edges(270, 0, False)
+                np.testing.assert_allclose(edges(270, 1), [0, .75], atol=.001)
+                np.testing.assert_allclose(edges(54, 1), [.2, .75], atol=.001)
+                np.testing.assert_allclose(edges(-600, 1), [.78, .83], atol=.001)
+            finally:
+                r.close()
 
     def test_compression_proxy_binds_other_included_meshes_away_from_the_cuff(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -2917,15 +3159,13 @@ RWBuffer<float4> Result : register(u0);
             expected = faces[np.isin(names, ["Stocking0", "Stocking1"])]
             self.assertGreater(len(expected), len(faces[names == "Stocking0"]))
             rows = np.unique(expected).astype("<u4")
-            with patch.object(self.exporter, "bake_limb_track", return_value=(
-                rows, np.zeros((17, len(rows), 4, 4), "<f4"),
-            )) as bake:
-                cloth = self.exporter.bake_component(
-                    node, temp, sections, comp, "unit", clothes, body, self.mod._blender_object_key,
-                )
-            bake.assert_called_once()
-            np.testing.assert_array_equal(bake.call_args.args[2], expected)
-            np.testing.assert_allclose(bake.call_args.args[6], [start[:3, 3], end[:3, 3]])
+            cloth = self.exporter.bake_component(
+                node, temp, sections, comp, "unit", clothes, body, self.mod._blender_object_key,
+            )
+            data = cloth["garments"][0]
+            self.assertEqual(len(data["proxy_nodes"]), 2)
+            np.testing.assert_allclose(data["proxy_followers"][:, :, 0, 3].sum(0), 1)
+            self.assertAlmostEqual(float(data["proxy_nodes"][0, -1, 1, 2]), .92)
             np.testing.assert_allclose(cloth["garments"][0]["path_axes"][0], [0, 0, -1, .92])
             np.testing.assert_array_equal(cloth["garments"][0]["proxy_rows"], rows)
 
@@ -2948,13 +3188,13 @@ RWBuffer<float4> Result : register(u0);
                         settings.cloth_path_start = types.SimpleNamespace(matrix_world=start)
                         settings.cloth_path_end = types.SimpleNamespace(matrix_world=end)
                 clothes, body = node._cloth_object_names(required=True)
-                with patch.object(self.exporter, "bake_limb_track") as bake:
+                with patch.object(self.exporter, "build_limb_proxy") as bake:
                     cloth = self.exporter.bake_component(
                         node, temp, sections, comp, "unit", clothes, body, self.mod._blender_object_key,
                     )
                 bake.assert_not_called()
                 self.assertTrue(cloth["garments"])
-                self.assertTrue(all("proxy_track" not in group for group in cloth["garments"]))
+                self.assertTrue(all("proxy_nodes" not in group for group in cloth["garments"]))
 
     def test_shared_mesh_with_independent_islands_uses_each_zones_arrow(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -2984,15 +3224,10 @@ RWBuffer<float4> Result : register(u0);
             node._get_export_space_matrix = lambda: None
             node._get_non_mirror_mirror = lambda: None
 
-            def stub_track(positions, normals, faces, body, weights, indices, path, base, **kwargs):
-                rows = np.unique(faces).astype("<u4") + base
-                return rows, np.zeros((17, len(rows), 4, 4), "<f4")
-
             clothes, body = node._cloth_object_names(required=True)
-            with patch.object(self.exporter, "bake_limb_track", side_effect=stub_track):
-                result = self.exporter.bake_component(
-                    node, root, sections, comp, "unit", clothes, body, self.mod._blender_object_key,
-                )
+            result = self.exporter.bake_component(
+                node, root, sections, comp, "unit", clothes, body, self.mod._blender_object_key,
+            )
             self.assertEqual(len(result["garments"]), 2)
             for garment in result["garments"]:
                 zone, = np.flatnonzero(garment["control_zones"][:, 0])
@@ -3016,13 +3251,13 @@ RWBuffer<float4> Result : register(u0);
             node._get_export_space_matrix = lambda: None
             node._get_non_mirror_mirror = lambda: None
             clothes, body = node._cloth_object_names(required=True)
-            with patch.object(self.exporter, "bake_limb_track", side_effect=self.exporter.ProxySectionCoverageError):
+            with patch.object(self.exporter, "build_limb_proxy", side_effect=self.exporter.ProxySectionCoverageError):
                 cloth = self.exporter.bake_component(
                     node, root, sections, comp, "unit", clothes, body, self.mod._blender_object_key,
                 )
             self.assertTrue(cloth["garments"])
             for garment in cloth["garments"]:
-                self.assertNotIn("proxy_track", garment)
+                self.assertNotIn("proxy_nodes", garment)
                 np.testing.assert_allclose(garment["path_axes"][0], (0, 0, -1, .2))
 
     @unittest.skipUnless(sys.platform == "win32", "D3D11 execution requires Windows")

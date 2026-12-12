@@ -12,8 +12,8 @@ import numpy as np
 
 from ..common.safe_write import write_bytes_if_changed_atomic
 from .drag_cloth_geometry import bake_garments
-from .drag_cloth_path import exported_path
-from .drag_cloth_proxy import bake_limb_track
+from .drag_cloth_path import exported_path, proxy_path
+from .drag_cloth_proxy import build_limb_proxy
 from .drag_cloth_proxy_core import ProxySectionCoverageError, islands
 from .drag_cloth_regions import reference_branches, cap_domain
 from .drag_collision import bake_sweep_order
@@ -41,6 +41,10 @@ SHADERS = (
     "self.hlsl",
     "select.hlsl",
 )
+PROXY_INPUTS = {
+    "config", "map", "representatives", "control_axes", "control_zones",
+    "proxy_rows", "proxy_nodes", "proxy_body", "proxy_followers",
+}
 DRAW_BEGIN = "; --- SSMT CLOTH DRAW BEGIN ---"
 DRAW_END = "; --- SSMT CLOTH DRAW END ---"
 
@@ -376,7 +380,7 @@ def _shader(node, name, constants):
         if name in ("frozen_display.hlsl", "frozen_skin.hlsl"):
             shared = shared.replace("RWBuffer<uint> Links : register(u3);", "")
         return (TOOLSET / name).read_text("utf8").replace('#include "cloth_nodes.hlsl"', shared)
-    if name == "startup.hlsl":
+    if name in ("startup.hlsl", "proxy_control.hlsl"):
         return (TOOLSET / name).read_text("utf8").replace(
             '#include "cloth_nodes.hlsl"', _shader(node, "cloth_nodes.hlsl", constants)
         )
@@ -415,8 +419,6 @@ def _shader(node, name, constants):
     text = text.replace('#include "constants.hlsli"', constants).replace(
         '#include "common.hlsli"', common
     )
-    if name == "proxy_apply.hlsl":
-        text = struct + "\n" + text
     if '#include "screen_direction.hlsli"' in text:
         text = text.replace('#include "screen_direction.hlsli"', (TOOLSET / "screen_direction.hlsli").read_text("utf8"))
     if name == "select.hlsl":
@@ -569,6 +571,36 @@ def _split_wear_batch(positions, triangles, selected, controls, ids, weights):
     return batches
 
 
+def _proxy_controls(positions, faces, controls, modes, node):
+    """Resolve the same physical edge for the UI, automatic and shared grabs."""
+    if any(modes.get(zone) == "track" for zone, *_ in controls):
+        if len(controls) != 1:
+            raise ValueError("沿肢体整体滑移需要独立的穿脱区域。具有多个箭头的衣物可继续使用共享穿脱")
+        return "track", controls
+    if not all(modes.get(zone) == "compress" for zone, *_ in controls):
+        return None, controls
+    if len(controls) == 1 and controls[0][-1] is not None:
+        return "compress", controls
+
+    rows = np.unique(faces)
+    local = np.searchsorted(rows, faces)
+    resolved = []
+    for zone, code, mask, region_faces, body, path in controls:
+        grab = mask[rows]
+        center = positions[rows[grab]].mean(0) if grab.any() and not grab.all() else None
+        suggestion, opened, layered = proxy_path(
+            positions[rows], local, {1: "NEGATIVE", 2: "POSITIVE", 3: "AUTO"}[code],
+            getattr(node, "cloth_up_axis", "AUTO"), center=center,
+            travel_ratio=1-float(getattr(node, "cloth_min_height_ratio", .22)),
+        )
+        if opened and not layered:
+            # The mesh solver already handles independent open stockings and
+            # shared arrows. Closed or nested skins need one continuous proxy.
+            return None, controls
+        resolved.append((zone, code, mask, region_faces, body, suggestion if path is None else path))
+    return "compress", resolved
+
+
 def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name_key):
     """Bake current exported geometry, never a character-specific pose table."""
     if not cloth_names:
@@ -706,12 +738,7 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
         split = _split_wear_batch(positions, triangles, selected, controls, zone_ids, zone_weights)
         batches.extend(split or [(selected, collider, controls)])
     for selected, collider, controls in batches:
-        proxy_mode = None
-        if len(controls) == 1 and controls[0][-1] is not None:
-            proxy_mode = proxy_modes.get(controls[0][0])
-        elif any(proxy_modes.get(zone) == "track" for zone, *_ in controls):
-            raise ValueError("沿肢体整体滑移需要独立的穿脱区域。具有多个箭头的衣物可继续使用共享穿脱")
-        proxy_faces = triangles[selected] if proxy_mode == "compress" else None
+        proxy_mode, controls = _proxy_controls(positions, triangles[selected], controls, proxy_modes, node)
         _, unique = np.unique(
             np.sort(triangles[collider], axis=1), axis=0, return_index=True
         )
@@ -806,50 +833,31 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
                 np.ones(cap_start, np.uint32),
                 np.zeros(len(body_faces) - cap_start, np.uint32),
             ]
-        track = None
         authored_paths = [(zone, rows, path) for zone, _, rows, _, _, path in controls if path is not None]
-        geometry_paths = authored_paths
-        compression_path = None
-        if proxy_faces is not None:
-            zone, mask, compression_path = geometry_paths[0]
-            direction = compression_path[1] - compression_path[0]
-            length = float(np.linalg.norm(direction))
-            axis = direction / length
-            garment_span = float(np.ptp(positions[np.unique(proxy_faces)] @ axis))
-            if length >= .9 * garment_span:
-                # The cuff geometry supplies input routing only. Reserve a
-                # valid local frame even when the proxy compresses further.
-                limit = min(length, float(np.ptp(positions[body_faces] @ axis)) * .048)
-                geometry_paths = [(zone, mask, np.stack((compression_path[0], compression_path[0] + axis * limit)))]
-        if proxy_mode == "track":
-            track_zone, mask, path = geometry_paths[0]
-            direction = path[1] - path[0]
-            length = float(np.linalg.norm(direction))
-            axis = direction / length
-            cloth_triangles = triangles[selected]
-            affected = cloth_triangles[mask[cloth_triangles].all(axis=1)]
-            if not len(affected):
-                raise ValueError(f"上下拖拽：区域 {track_zone} 没有命中可整体滑移的衣物面")
+        baked = []
+        if proxy_mode:
+            zone, _, path = max(authored_paths, key=lambda item: np.linalg.norm(item[2][1]-item[2][0]))
+            # The brush selects the grab, never a subset of the display
+            # triangles. Unpainted lining and closed hardware follow as well.
+            surface = body_faces[:cap_start] if body_domain is not None else body_faces
             try:
-                track = bake_limb_track(
-                    positions, normals, affected, reference_body_faces, weights, indices, path, base,
+                baked = [build_limb_proxy(
+                    positions, normals, triangles[selected], surface, path, base,
+                    motion=proxy_mode, paths=authored_paths, runtime_count=count,
+                    min_span=float(getattr(node, "cloth_min_span_ratio", .05)),
+                    budget=getattr(node, "cloth_proxy_budget", 2450),
                     surface_gap=surface_gap,
-                )
+                )]
             except ProxySectionCoverageError as error:
-                raise ValueError(f"上下拖拽：区域 {track_zone} 的整体滑移缺少连续的碰撞体截面：{error}") from error
-            # The existing grab/state machine still needs a local cuff frame.
-            # The published geometry and the actual control use the full arrow.
-            cuff_travel = min(length, float(np.ptp(positions[body_faces] @ axis)) * .048)
-            geometry_paths = [(track_zone, mask, np.stack((path[0], path[0] + axis * cuff_travel)))]
-        def bake_openings(paths):
+                if proxy_mode == "track":
+                    raise ValueError(f"上下拖拽：区域 {zone} 的整体滑移缺少连续的碰撞体截面：{error}") from error
+                print(f"[DragInteraction] 上下拖拽区域 {zone}：{error}，按原箭头使用衣物网格求解")
+            except ValueError as error:
+                raise ValueError(f"上下拖拽区域 {zone}：{error}") from error
+        if not baked:
             try:
-                return bake_garments(
-                    positions,
-                    normals,
-                    triangles[selected],
-                    body_faces,
-                    count,
-                    base,
+                baked = bake_garments(
+                    positions, normals, triangles[selected], body_faces, count, base,
                     budget=getattr(node, "cloth_proxy_budget", 2450),
                     up_axis=getattr(node, "cloth_up_axis", "AUTO"),
                     two_ended_rows=two_ended,
@@ -861,49 +869,18 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
                     body_skin_faces=cap_start,
                     reference_body_faces=reference_body_faces,
                     automatic_rows=automatic_rows,
-                    manual_paths=paths,
-                    proxy_control_only=track is not None,
+                    manual_paths=authored_paths,
                 )
             except ValueError as error:
                 zones = "、".join(str(zone) for zone in sorted({control[0] for control in controls}))
                 raise ValueError(f"上下拖拽区域 {zones}：{error}") from error
 
-        baked = bake_openings(geometry_paths)
-        if track is not None:
-            if not baked:
-                raise ValueError(f"上下拖拽：区域 {track_zone} 找不到可供抓取的开口")
-            data = max(baked, key=lambda item: len(np.intersect1d(np.flatnonzero(item["map"] != 0xFFFFFFFF), track[0])))
-            baked = [data]
-            data["proxy_rows"], data["proxy_track"] = track
-            data["map"][track[0]] = np.minimum(data["map"][track[0]], int(data["config"][0, 0]) - 1)
-            data["path_controls"][track_zone] = (1, 1.0)
-            data["path_axes"][track_zone] = (*axis, length)
-        elif proxy_faces is not None and baked:
-            zone = geometry_paths[0][0]
-            # Only the cuff carrier supplies the legacy control frame. The
-            # proxy carries every included object, including unpainted hardware.
-            data = max(baked, key=lambda item: np.count_nonzero(item["map"] != 0xFFFFFFFF))
-            surface = data["surface_mask"] != 0
-            cfg = data["config"]
-            try:
-                rows, track_data = bake_limb_track(
-                    positions, normals, proxy_faces, body_faces[surface], weights, indices,
-                    compression_path, base, compression_frame=cfg[6:8, :3], surface_gap=surface_gap,
-                )
-            except ProxySectionCoverageError as error:
-                if geometry_paths is not authored_paths:
-                    baked = bake_openings(authored_paths)
-                print(f"[DragInteraction] 上下拖拽区域 {zone}：{error}，按原箭头使用衣物网格求解")
-            else:
-                baked = [data]
-                data["proxy_rows"], data["proxy_track"] = rows, track_data
-                data["path_axes"][zone] = (*axis, length)
-                data["map"][rows] = np.minimum(data["map"][rows], int(cfg[0, 0]) - 1)
         if not baked:
             if new_pool:
                 bodies.pop()
             continue
-        bodies[pool]["surface"] = baked[0]["surface_mask"]
+        if "surface_mask" in baked[0]:
+            bodies[pool]["surface"] = baked[0]["surface_mask"]
         for data in baked:
             owned = data["map"] != 0xFFFFFFFF
             if np.any(written_rows & owned):
@@ -1008,67 +985,68 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
             if np.any(garment_rows[: len(rows)] & rows):
                 limit = data.get("path_controls", {}).get(zone)
                 if limit is not None:
-                    controls[zone] = [limit[0], limit[1], 0, 1]
+                    controls[zone] = [limit[0], limit[1], int("proxy_nodes" in data), 1]
                     control_axes[zone] = data["path_axes"][zone]
                 elif path is None:
                     controls[zone] = [code, 1, 0, 0]
         data["control_zones"] = controls
         data["control_axes"] = control_axes
-        pool = bodies[data["body_index"]]
-        leaves = int(pool["leaves"])
-        owner_bounds = np.zeros(leaves * 2, np.uint32)
-        ordered = pool["order"]
-        owner_bounds[leaves : leaves + len(ordered)] = np.where(
-            data["surface_mask"][ordered] != 0,
-            np.left_shift(np.uint32(1), data["body_regions"][ordered]),
-            0,
-        )
-        level = leaves // 2
-        while level:
-            owner_bounds[level : level * 2] = (
-                owner_bounds[level * 2 : level * 4 : 2]
-                | owner_bounds[level * 2 + 1 : level * 4 : 2]
-            )
-            level //= 2
-        data["body_owner_bounds"] = owner_bounds
-        if cfg[13, 2] > 0.5 and 0.5 < cfg[14, 3] < 1.5:
-            cfg[14, 0] = max(0.0, cfg[14, 2] - cfg[13, 3])
         p = int(cfg[0, 0])
         h = int(cfg[1, 3])
         ec = int(cfg[1, 1])
         fc = int(cfg[1, 2])
-        if cfg[14, 3] < 1.5 and not data.get("path_controls"):
-            cfg[4, 0] = float(getattr(node, "cloth_min_height_ratio", 0.22))
-        owner = int(cfg[12, 3])
-        selected = (
-            data["body_regions"] == owner
-            if owner
-            else np.ones(len(body_faces), dtype=bool)
-        )
-        ranges = (positions[body_faces[selected]] - cfg[8, :3]) @ cfg[6, :3]
-        if not len(ranges):
-            raise ValueError("上下拖拽：没有属于这条衣物的身体碰撞表面")
-        lo = float(ranges.min() / max(cfg[6, 3], 1e-6))
-        hi = float(ranges.max() / max(cfg[6, 3], 1e-6))
-        data["level_config"] = np.array([[lo, hi, 128 / max(hi-lo, 1e-5), 128 if cfg[15, 2] > .5 and not (cfg.shape[0] > 16 and cfg[16, 3] > 1.5) else 0]], np.float32)
-        intervals = sorted(zip(ranges.min(1), ranges.max(1)))
-        minimum = 0.0 if cfg[13, 2] > 0.5 else float(cfg[6, 3] * cfg[4, 0])
-        if cfg[14, 3] > 0.5 and cfg[14, 3] < 1.5:
-            minimum, maximum = 0.0, float(cfg[6, 3] * cfg[14, 0])
-        else:
-            maximum = float(cfg[6, 3])
-        reached = minimum
-        tolerance = float(cfg[6, 3]) * 1e-5
-        for start, end in intervals:
-            if end < reached:
-                continue
-            if start > reached + tolerance:
-                break
-            reached = max(reached, float(end))
-        if reached < maximum - tolerance:
-            raise ValueError(
-                "上下拖拽：身体碰撞体未连续覆盖袜口到最低位置，请扩大身体选择或提高最低袜口高度比例"
+        if "proxy_nodes" not in data:
+            pool = bodies[data["body_index"]]
+            leaves = int(pool["leaves"])
+            owner_bounds = np.zeros(leaves * 2, np.uint32)
+            ordered = pool["order"]
+            owner_bounds[leaves : leaves + len(ordered)] = np.where(
+                data["surface_mask"][ordered] != 0,
+                np.left_shift(np.uint32(1), data["body_regions"][ordered]),
+                0,
             )
+            level = leaves // 2
+            while level:
+                owner_bounds[level : level * 2] = (
+                    owner_bounds[level * 2 : level * 4 : 2]
+                    | owner_bounds[level * 2 + 1 : level * 4 : 2]
+                )
+                level //= 2
+            data["body_owner_bounds"] = owner_bounds
+            if cfg[13, 2] > 0.5 and 0.5 < cfg[14, 3] < 1.5:
+                cfg[14, 0] = max(0.0, cfg[14, 2] - cfg[13, 3])
+            if cfg[14, 3] < 1.5 and not data.get("path_controls"):
+                cfg[4, 0] = float(getattr(node, "cloth_min_height_ratio", 0.22))
+            owner = int(cfg[12, 3])
+            selected = (
+                data["body_regions"] == owner
+                if owner
+                else np.ones(len(body_faces), dtype=bool)
+            )
+            ranges = (positions[body_faces[selected]] - cfg[8, :3]) @ cfg[6, :3]
+            if not len(ranges):
+                raise ValueError("上下拖拽：没有属于这条衣物的身体碰撞表面")
+            lo = float(ranges.min() / max(cfg[6, 3], 1e-6))
+            hi = float(ranges.max() / max(cfg[6, 3], 1e-6))
+            data["level_config"] = np.array([[lo, hi, 128 / max(hi-lo, 1e-5), 128 if cfg[15, 2] > .5 and not (cfg.shape[0] > 16 and cfg[16, 3] > 1.5) else 0]], np.float32)
+            intervals = sorted(zip(ranges.min(1), ranges.max(1)))
+            minimum = 0.0 if cfg[13, 2] > 0.5 else float(cfg[6, 3] * cfg[4, 0])
+            if cfg[14, 3] > 0.5 and cfg[14, 3] < 1.5:
+                minimum, maximum = 0.0, float(cfg[6, 3] * cfg[14, 0])
+            else:
+                maximum = float(cfg[6, 3])
+            reached = minimum
+            tolerance = float(cfg[6, 3]) * 1e-5
+            for start, end in intervals:
+                if end < reached:
+                    continue
+                if start > reached + tolerance:
+                    break
+                reached = max(reached, float(end))
+            if reached < maximum - tolerance:
+                raise ValueError(
+                    "上下拖拽：身体碰撞体未连续覆盖袜口到最低位置，请扩大身体选择或提高最低袜口高度比例"
+                )
         constants = "\n".join(
             f"#define {name} {value}"
             for name, value in [
@@ -1088,9 +1066,24 @@ def bake_component(node, root, sections, comp, ns, cloth_names, body_names, name
                 ("CLOTH_CLOSED_DOMAIN", int(cfg.shape[0] > 16 and cfg[16, 3] > 0.5)),
             ]
         )
-        if "proxy_track" in data:
-            constants += f"\n#define PROXY_SAMPLES {len(data['proxy_track'])}\n"
-            assets.put(f"g{index}/proxy_apply.hlsl", _shader(node, "proxy_apply.hlsl", constants))
+        if "proxy_nodes" in data:
+            nodes = data["proxy_nodes"]
+            constants += "\n" + "\n".join(
+                f"#define {key} {value}" for key, value in (
+                    ("PROXY_BRANCHES", len(nodes)),
+                    ("PROXY_COUNT", nodes.shape[1]),
+                    ("PROXY_SIDES", data["proxy_sides"]),
+                    ("PROXY_LEVELS", data["proxy_body"].shape[1]),
+                    ("PROXY_SLIDE", int(data["proxy_slide"])),
+                    ("PROXY_TWO_ENDS", int(cfg[13, 2] > .5)),
+                    ("PROXY_SELF", int(getattr(node, "cloth_self_collision", False))),
+                )
+            )
+            for name in ("proxy_control.hlsl", "proxy_solve.hlsl", "proxy_apply.hlsl", "select.hlsl", "exterior.hlsl"):
+                assets.put(f"g{index}/{name}", _shader(node, name, constants))
+            for name in PROXY_INPUTS:
+                assets.put(f"g{index}/{name}.buf", data[name])
+            continue
         hem_map = data["hem_map"]
         upper = int(cfg[13, 0]) if cfg[13, 2] > 0.5 else h
         foot = ((hem_map >= upper) & (hem_map < h)) if cfg[13, 2] > 0.5 else data["rest"][1::2, 2] < .065
@@ -1329,6 +1322,90 @@ class _Emitter:
     def clear_uavs():
         return [f"cs-u{i} = null" for i in range(8)]
 
+    def proxy_garment(self, g, data, path, select):
+        r = lambda name: self.r(f"G{g}_" + name)
+        branches, particles = data["proxy_nodes"].shape[:2]
+        for slot in (1, 2):
+            call = lambda tag: self.shader(f"G{g}{tag}_s{slot}")
+            pose = f"G{g}_ProxyPose_s{slot}"
+            contact = f"G{g}_ProxyContact_s{slot}"
+            body = self.body_index(g)
+            self.resource(pose, branches * particles * 5, "R32G32B32A32_FLOAT", writable=True)
+            self.resource(contact, len(data["proxy_rows"]), "R32G32B32A32_FLOAT", writable=True)
+            self.s(call("Control"), [
+                "cs = " + path + "/proxy_control.hlsl",
+                *self.parameters(slot, 0, g),
+                f"x119 = time - {self.var}wear_started",
+                f"z119 = {self.var}start_x",
+                f"w119 = {self.var}start_y",
+                "cs-t2 = ref " + self.skin_palette(1),
+                "cs-t3 = ref " + self.skin_palette(2),
+                "cs-t67 = ref " + self.r("DetectInput"),
+                "cs-t77 = null",
+                "cs-t82 = ref " + r("Config"),
+                "cs-t85 = ref " + r("Representatives"),
+                "cs-t86 = ref " + self.r("Blend"),
+                "cs-t88 = ref " + r("ControlAxes"),
+                "cs-t94 = ref " + r("Map"),
+                "cs-t96 = ref " + r("Decision"),
+                "cs-t110 = ref " + r("ControlZones"),
+                "cs-u1 = ref " + r("State"),
+                "Dispatch = 1, 1, 1", "cs-u1 = null",
+            ])
+            self.s(call("ProxySolve"), [
+                "cs = " + path + "/proxy_solve.hlsl",
+                *self.parameters(slot, 1, g),
+                "cs-t24 = ref " + self.r("NativeInput"),
+                "cs-t28 = ref " + r("ProxyNodes"),
+                "cs-t29 = ref " + r("ProxyBody"),
+                "cs-t30 = null",
+                "cs-t77 = ref " + r("State"),
+                "cs-t82 = ref " + r("Config"),
+                "cs-t96 = ref " + r("Decision"),
+                "cs-u0 = ref " + self.r(pose),
+                f"Dispatch = {branches}, 1, 1", "cs-u0 = null",
+            ])
+            self.s(call("Apply"), [
+                "cs = " + path + "/proxy_apply.hlsl",
+                f"if time <= {self.var}solve_until",
+                f"\ty115 = {self.bodies[body]['leaves']}",
+                "else", "\ty115 = 0", "endif",
+                "cs-t24 = ref " + self.r("NativeInput"),
+                "cs-t28 = ref " + r("ProxyRows"),
+                "cs-t29 = ref " + r("ProxyFollowers"),
+                "cs-t30 = ref " + self.r(pose),
+                "cs-t77 = ref " + r("State"),
+                "cs-t82 = ref " + r("Config"),
+                "cs-t87 = ref " + self.body_name(body, "BodyVerts"),
+                "cs-t89 = ref " + self.body_name(body, "BodyOrder"),
+                "cs-t91 = ref " + self.body_name(body, f"Bounds_s{slot}"),
+                "cs-t96 = ref " + r("Decision"),
+                "cs-u1 = ref " + self.r(contact),
+                "cs-u0 = ref " + self.r(f"Write_s{slot}"),
+                f"Dispatch = {(len(data['proxy_rows']) + 127) // 128}, 1, 1",
+                "cs-u0 = null", "cs-u1 = null", "cs-t28 = null", "cs-t29 = null", "cs-t30 = null", "cs-t77 = null",
+            ])
+            simulate = self.cmd(f"G{g}Simulate_s{slot}")
+            self.s(simulate, [
+                f"if {self.var}state_boot_g{g} == 0",
+                "\tclear = " + r("State"),
+                f"\t{self.var}state_boot_g{g} = 1",
+                "endif",
+                f"w118 = {slot}",
+                "run = " + select,
+                f"{self.var}control_due_g{g} = 0",
+                f"if {self.var}control_time_g{g} != time",
+                f"\t{self.var}control_due_g{g} = 1",
+                f"\t{self.var}control_time_g{g} = time",
+                "endif",
+                "run = " + call("Control"),
+                "run = " + call("ProxySolve"),
+                "run = " + call("Apply"),
+            ])
+            # An unchanged cursor transports local offsets in ProxySolve,
+            # skipping all material iterations even on a newly posed body.
+            self.s(self.cmd(f"G{g}Follow_s{slot}"), ["run = " + simulate])
+
     def garment(self, g, data):
         cfg = data["config"]
         p = int(cfg[0, 0])
@@ -1371,14 +1448,19 @@ class _Emitter:
             "AttachmentRoles": ("attachment_roles", "R32_UINT"),
             "SkinMix": ("skin_mix", "R32_FLOAT"),
         }
+        live_proxy = "proxy_nodes" in data
+        if live_proxy:
+            static.update({
+                "ProxyRows": ("proxy_rows", "R32_UINT"),
+                "ProxyNodes": ("proxy_nodes", "R32G32B32A32_FLOAT"),
+                "ProxyBody": ("proxy_body", "R32G32B32A32_FLOAT"),
+                "ProxyFollowers": ("proxy_followers", "R32G32B32A32_FLOAT"),
+            })
         for name, (file, fmt) in static.items():
-            self.resource(f"G{g}_" + name, fmt=fmt, file=path + "/" + file + ".buf")
-        tracked = "proxy_track" in data
-        if tracked:
-            self.resource(f"G{g}_ProxyRows", fmt="R32_UINT", file=path + "/proxy_rows.buf")
-            self.resource(f"G{g}_ProxyTrack", fmt="R32G32B32A32_FLOAT", file=path + "/proxy_track.buf")
+            if not live_proxy or file in PROXY_INPUTS:
+                self.resource(f"G{g}_" + name, fmt=fmt, file=path + "/" + file + ".buf")
         quality_enabled = cfg.shape[0] > 16 and cfg[16, 3] > 0.5
-        quality_rows = 2 * (p + int(cfg[0, 2])) if quality_enabled else 0
+        quality_rows = 2 * (p + int(cfg[0, 2])) if quality_enabled and not live_proxy else 0
         self.resource(
             f"G{g}_State", 220 + quality_rows, "R32G32B32A32_FLOAT", writable=True
         )
@@ -1408,6 +1490,9 @@ class _Emitter:
                 "cs-u6 = null",
             ],
         )
+        if live_proxy:
+            self.proxy_garment(g, data, path, select)
+            return
         for slot in (1, 2):
             self.global_(f"boot_g{g}_s{slot}", 0)
             self.resource(f"G{g}_FrozenMesh_s{slot}", p, "R32G32B32A32_FLOAT", writable=True)
@@ -1698,18 +1783,6 @@ class _Emitter:
                     "cs-t74 = null",
                 ],
             )
-            if tracked:
-                self.s(call("Apply"), [
-                    "cs = " + path + "/proxy_apply.hlsl",
-                    "cs-t2 = ref " + self.skin_palette(1),
-                    "cs-t3 = ref " + self.skin_palette(2),
-                    "cs-t24 = ref " + self.r("NativeInput"),
-                    "cs-t28 = ref " + r("ProxyRows"), "cs-t29 = ref " + r("ProxyTrack"),
-                    "cs-t77 = ref " + r("State"), "cs-t96 = ref " + r("Decision"),
-                    "cs-u0 = ref " + self.r(f"Write_s{slot}"),
-                    f"Dispatch = {(len(data['proxy_rows']) + 127) // 128}, 1, 1",
-                    "cs-u0 = null", "cs-t28 = null", "cs-t29 = null", "cs-t77 = null",
-                ])
             lines = [
                 f"{self.var}passive = 0",
                 f"{self.var}repair_g{g} = 0",
@@ -1747,10 +1820,6 @@ class _Emitter:
                 run("Frame"),
                 run("Startup"),
             ]
-            if tracked:
-                self.s(self.cmd(f"G{g}Simulate_s{slot}"), lines + [run("Apply")])
-                self.s(self.cmd(f"G{g}Follow_s{slot}"), ["run = " + self.cmd(f"G{g}Simulate_s{slot}")])
-                continue
             if quality_enabled:
                 lines += [run("Precision")]
             lines += [run("Advect")]
@@ -1877,7 +1946,13 @@ class _Emitter:
         selection += [
             *saved,
             f"store = {var}intent, {self.r('Intent')}, 0",
+            f"{var}proxy_grab = 0",
+            f"if {var}intent == 3",
+            f"\t{var}proxy_grab = 1",
+            f"\t{var}intent = 2",
+            "endif",
             f"if {var}intent == 2",
+            f"\t{var}wear_started = time",
             f"\tclear = ResourceDragJiggleScreenState_{self.suffix} 0.0",
             f"\tclear = ResourceDragJiggleState_{self.suffix} 0.0",
             "else", f"\t{var}intent = 1", "endif",
@@ -1952,6 +2027,8 @@ class _Emitter:
             ("start_x", 0),
             ("start_y", 0),
             ("wear_held", 0),
+            ("wear_started", -1),
+            ("proxy_grab", 0),
             ("jiggle_slot", 0),
             ("jiggle_dispatch_slot", 0),
             ("seen", 0),
@@ -1967,6 +2044,9 @@ class _Emitter:
         if self.bone_input:
             self.global_("bone_slot", 0)
             self.resource("BonePalette", fmt="R32G32B32A32_FLOAT", alias=True)
+        # Display contacts share the body bounds, but only the generic
+        # mesh solver needs the expensive exterior winding pass.
+        mesh_bodies = sorted({self.body_index(g) for g, item in enumerate(m["garments"]) if "proxy_nodes" not in item})
         for slot in (1, 2):
             self.global_(f"ready_s{slot}", -1)
             self.global_(f"source_valid_s{slot}", 0)
@@ -1998,8 +2078,9 @@ class _Emitter:
             for name in ("Native", "Published"):
                 self.resource(f"{name}_s{slot}", stride=stride, alias=True)
             self.resource(f"NativeBlend_s{slot}", alias=True)
-            for index, pool in enumerate(self.bodies):
+            for index in range(len(self.bodies)):
                 prefix = f"B{index}_" if index else ""
+                pool = self.bodies[index]
                 leaves = pool["leaves"]
                 body = lambda name, index=index: self.body_name(index, name)
                 self.resource(
@@ -2199,37 +2280,33 @@ class _Emitter:
                 + self.r(f"Write_s{slot}")
                 + " = ref "
                 + self.r(f"Output_s{slot}"),
-                "\t\t\trun = " + self.shader(f"Leaves_s{slot}"),
-                "\t\t\trun = " + self.shader(f"Roots_s{slot}"),
             ]
-            for index in range(1, len(self.bodies)):
-                lines.extend(
-                    "\t\t\trun = " + self.shader(f"B{index}_{tag}_s{slot}")
-                    for tag in ("Leaves", "Roots")
-                )
-            for index in range(len(self.bodies)):
-                prefix = f"B{index}_" if index else ""
-                lines.append("\t\t\trun = " + self.shader(f"{prefix}Exterior_s{slot}"))
             if m["dynamic_bind"] is None:
-                insertion = next(
-                    i
-                    for i, line in enumerate(lines)
-                    if line.strip() == "run = " + self.shader(f"Leaves_s{slot}")
-                )
-                lines.insert(insertion, "\t\t\trun = " + self.shader("CopyBind"))
-            body_start = next(
-                i for i, line in enumerate(lines)
-                if line.strip() == "run = " + self.shader(f"Leaves_s{slot}")
-            )
-            lines.insert(body_start, f"\t\t\tif time <= {self.var}solve_until")
-            for i in range(body_start+1, len(lines)):
-                lines[i] = "\t" + lines[i]
-            lines.append("\t\t\tendif")
-            lines += [f"\t\t\tif time <= {self.var}solve_until"]
-            lines += ["\t\t\t\trun = "+self.cmd(f"G{g}Simulate_s{slot}")for g in range(len(m["garments"]))]
-            lines += ["\t\t\telse"]
-            lines += ["\t\t\t\trun = "+self.cmd(f"G{g}Follow_s{slot}")for g in range(len(m["garments"]))]
-            lines += ["\t\t\tendif"]
+                lines.append("\t\t\trun = " + self.shader("CopyBind"))
+            if self.bodies:
+                lines.append(f"\t\t\tif time <= {self.var}solve_until")
+                for index in range(len(self.bodies)):
+                    prefix = f"B{index}_" if index else ""
+                    lines.extend("\t\t\t\trun = " + self.shader(f"{prefix}{tag}_s{slot}")
+                                 for tag in ("Leaves", "Roots"))
+                    if index in mesh_bodies:
+                        lines += [f"\t\t\t\tif {self.var}proxy_grab == 0",
+                                  "\t\t\t\t\trun = " + self.shader(f"{prefix}Exterior_s{slot}"),
+                                  "\t\t\t\tendif"]
+                lines.append("\t\t\tendif")
+            for g, garment in enumerate(m["garments"]):
+                if "proxy_nodes" in garment:
+                    lines.append("\t\t\trun = " + self.cmd(f"G{g}Simulate_s{slot}"))
+                else:
+                    lines += [
+                        f"\t\t\tif time <= {self.var}solve_until && {self.var}proxy_grab == 0",
+                        "\t\t\t\trun = " + self.cmd(f"G{g}Simulate_s{slot}"),
+                        # Follow initializes a newly selected render slot
+                        # from the garment's shared progress after a swap.
+                        f"\t\t\telif {self.var}state_boot_g{g} == 1",
+                        "\t\t\t\trun = " + self.cmd(f"G{g}Follow_s{slot}"),
+                        "\t\t\tendif",
+                    ]
             lines += [
                 f"\t\t\t{self.var}ready_s{slot} = time",
                 "\t\tendif",

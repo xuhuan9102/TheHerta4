@@ -321,6 +321,7 @@ void Control()
     bool held=IniParams[117].x>.5;float cursor=IniParams[116].w,screen=max(IniParams[117].y,1);
     float cursorX=IniParams[118].x;
     uint slot=(uint)clamp(round(IniParams[118].w),1,2);
+#ifndef PROXY_SIDES
     float4 initialized=State[16+slot];
     // The grab belongs to the garment. A different render slot can still be
     // initializing its particles while the same grab and cursor motion continue.
@@ -329,6 +330,7 @@ void Control()
     {
         a.z=0;a.w=cursor;b.x=-1;b.y=cursorX;State[0]=a;State[1]=b;return;
     }
+#endif
     if(held && a.z<.5)
     {
         b.x=-1;State[14]=0;uint n,stride;Detect.GetDimensions(n,stride);
@@ -340,7 +342,14 @@ void Control()
                 uint particle=WearMap[row];
                 if(particle<PARTICLE_COUNT)
                 {
-                    b.x=Rest[particle*2+1].y;
+#ifdef PROXY_SIDES
+                    // Every selected display surface, including the lining,
+                    // can start a grab on the same continuous sleeve.
+                    float2 material = float2(0,1);
+#else
+                    float2 material = Rest[particle*2+1].yz;
+#endif
+                    b.x=material.x;
                     uint zones;ControlZones.GetDimensions(zones);
                     uint zone=(uint)max(round(Detect[7].w),0);
                     uint code=zone<zones?(uint)ControlZones[zone].x:0;
@@ -348,7 +357,7 @@ void Control()
                     else if(TwoEnded() || code!=3)
                     {
                         {
-                            b.x=code==3?(Rest[particle*2+1].z>=.5?0:1):(code==1?0:1);
+                            b.x=code==3?(material.y>=.5?0:1):(code==1?0:1);
                             float signValue=b.x<.5?-1:1;
                             float3 direction=State[5].xyz*signValue;
                             float3 travel=0;
@@ -390,6 +399,16 @@ void Control()
             }
         }
     }
+#ifdef PROXY_SIDES
+    // Consume the displacement that crossed the gesture threshold now.
+    // Otherwise a quick drag and release between frames loses the whole pull.
+    if(held && a.z<.5 && b.x>=0 && IniParams[119].x==0)
+    {
+        a.z=1;
+        b.y=IniParams[119].z;
+        a.w=IniParams[119].w;
+    }
+#endif
     if(held && a.z>.5 && b.x>=0)
     {
         if(TwoEnded() || State[14].w!=0)

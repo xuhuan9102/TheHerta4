@@ -58,5 +58,7 @@ void main()
     float along = dot(cursor.xy, path);
     // A foreshortened path or diagonal grab leaves the ordinary drag selected.
     if (pathLength2 >= 36.0 && along * along >= 0.75 * pathLength2 * motionLength2)
-        Intent[0] = 2.0;
+        // Reuse the one existing gesture readback to identify a sleeve
+        // grab. The host restores the shared wear intent before routing.
+        Intent[0] = ControlZones[zone].z > .5 ? 3.0 : 2.0;
 }

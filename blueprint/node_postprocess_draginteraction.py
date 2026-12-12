@@ -392,30 +392,30 @@ class SSMT_DragZoneSettings(bpy.types.PropertyGroup):
     )
     cloth_limb_slide: bpy.props.BoolProperty(
         name="沿肢体整体滑移",
-        description="使用连续代理带动本区域的衣片和附件，沿穿脱箭头整体移动。需要设置箭头起点和端点",
+        description="在 GPU 上实时求解连续布料代理，带动本区域的衣片和附件沿穿脱箭头整体移动。需要设置箭头起点和端点",
         default=False,
     )
     cloth_proxy_enabled: bpy.props.BoolProperty(
         name="代理穿脱",
         description=(
-            "为区域内可独立控制的衣片生成代理，沿各自的穿脱箭头收拢。"
-            "自动方向或多个区域共控同一片连续衣物时使用共享求解。勾选沿肢体整体滑移时改为整件滑动"
+            "在 GPU 上实时计算代理布料的拉伸、弯曲和身体接触。优先识别开口，封闭衣物按包围框边沿抓取。"
+            "双层衣片共用代理，保留内外层间距。勾选沿肢体整体滑移时改为整件滑动"
         ),
         default=True,
     )
     cloth_direction: bpy.props.EnumProperty(
         name="穿脱方向",
-        description="按衣物轴设置开口移动方向。向上穿脱需要独立下开口；向下也兼容原来的闭合脚部丝袜",
+        description="按衣物轴设置移动方向。代理优先识别开口，封闭模型使用包围框的上沿或下沿",
         items=[
             ('AUTO', "默认穿脱", "沿用旧版上沿向下穿脱；双端模式中按抓取位置选择开口"),
-            ('NEGATIVE', "向下（沿衣物轴负向）", "控制上开口向下收拢，反向拖动可展开"),
-            ('POSITIVE', "向上（沿衣物轴正向）", "控制下开口向上收拢，反向拖动可展开"),
+            ('NEGATIVE', "向下（沿衣物轴负向）", "控制上沿向下收拢，反向拖动可展开"),
+            ('POSITIVE', "向上（沿衣物轴正向）", "控制下沿向上收拢，反向拖动可展开"),
         ],
         default='AUTO',
     )
     cloth_path_start: bpy.props.PointerProperty(
         name="穿脱箭头起点", type=bpy.types.Object,
-        description="衣物开口的起始位置；与端点一起明确指定穿脱方向和最大行程，优先于自动方向",
+        description="放在衣物开口或封闭模型的边沿，与端点一起指定穿脱方向和最大行程，优先于自动方向",
         poll=lambda self, obj: obj.type == 'EMPTY',
     )
     cloth_path_end: bpy.props.PointerProperty(
@@ -910,7 +910,8 @@ class SSMT_OT_DragClothPath(bpy.types.Operator):
                 _, first, inverse = np.unique(np.rint(p / 1e-6).astype(np.int64), axis=0, return_index=True, return_inverse=True)
                 f = inverse[np.concatenate(faces)]
                 path = suggest_path(p[first], f, np.asarray(zone.matrix_world, float)[:3, 3],
-                                    settings.cloth_direction, np.concatenate(bodies) if bodies else None)
+                                    settings.cloth_direction, np.concatenate(bodies) if bodies else None,
+                                    proxy=settings.cloth_proxy_enabled or settings.cloth_limb_slide)
             except (ValueError, IndexError) as exc:
                 self.report({'ERROR'}, str(exc))
                 return {'CANCELLED'}
@@ -951,7 +952,7 @@ class SSMT_OT_DragClothPath(bpy.types.Operator):
         target.hide_set(False)
         target.select_set(True)
         context.view_layer.objects.active = target
-        self.report({'INFO'}, "按 G 移动端点调整行程；起点放在衣物开口，端点为停止位置")
+        self.report({'INFO'}, "起点放在衣物开口或封闭模型的边沿，按 G 移动端点调整行程")
         return {'FINISHED'}
 
 
@@ -1204,7 +1205,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
     cloth_drag_sensitivity: bpy.props.FloatProperty(name="穿脱灵敏度", default=2.0, min=.1, max=5.0)
     cloth_surface_gap_mm: bpy.props.FloatProperty(name="贴合间隙（毫米）", description="活动衣片与身体表面的间隙，1毫米对应当前导出模型的0.001单位", default=1.0, min=0, max=30, soft_max=10, precision=2)
     cloth_sleep_enabled: bpy.props.BoolProperty(name="拖动时稳定检测", description="影响拖动求解中的稳定检测；停住或松手后始终冻结形状，仅保留骨骼随动", default=True)
-    cloth_adaptive_quality: bpy.props.BoolProperty(name="动态计算精度", description="仅在有效拖动时按移动距离分配子步与材料迭代，碰撞或拉伸未通过时追加修正；停住后不再校准", default=True)
+    cloth_adaptive_quality: bpy.props.BoolProperty(name="动态计算精度", description="按拖动距离分配计算量。连续代理小幅移动时执行 4 轮约束，快速拖动或关闭此选项时执行 8 轮。停住后保持形状", default=True)
     cloth_self_collision: bpy.props.BoolProperty(name="衣物自碰撞", description="生成粒子自分离约束；关闭后允许衣物褶皱相互重叠，仍保留与所选身体分区的碰撞", default=False)
     cloth_stretch_compliance: bpy.props.FloatProperty(name="拉伸柔度（越小越硬）", default=.00003, min=.000001, max=.01, precision=6)
     cloth_bend_compliance: bpy.props.FloatProperty(name="弯曲柔度（越小越硬）", default=.0008, min=.000001, max=.1, precision=6)

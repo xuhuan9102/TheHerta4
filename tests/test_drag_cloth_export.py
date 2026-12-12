@@ -49,6 +49,22 @@ class ClothExportAuditTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Manifest hash mismatch"):
                 audit(root)
 
+    def test_live_proxy_audit_checks_solver_and_both_render_slots(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            node, sections, comp = self.fixture.prepare_proxy(root)
+            self.fixture.exporter.emit_components(node, sections, [comp], "unit")
+            ini = root / "fixture.ini"
+            text = "\n".join(name + "\n" + "\n".join(lines) for name, lines in sections.items())
+            ini.write_text(text, "utf8")
+            live, = audit(root)["garments"]
+            self.assertEqual(live["proxy_particles"], 768)
+            self.assertNotIn("proxy_samples", live)
+            ini.write_text(text.replace("cs-t30 = ref ResourceSSMTCloth_abc123_unit_G0_ProxyPose_s2",
+                                        "cs-t30 = null"), "utf8")
+            with self.assertRaisesRegex(ValueError, "Invalid live proxy binding"):
+                audit(root)
+
     def test_cloth_audit_allows_other_postprocessors_to_manage_textures(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

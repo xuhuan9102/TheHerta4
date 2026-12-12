@@ -155,6 +155,19 @@ try:
     bpy.context.view_layer.update()
     tip = start.matrix_world @ Vector((0, 0, start.empty_display_size))
     assert (tip - end.matrix_world.translation).length < 1e-5
+    # Close both ends and ask the real operator for a new arrow. It must
+    # find the lower bound with the same positive direction as the open tube.
+    zone.ssmt_drag_zone.cloth_path_start = None
+    zone.ssmt_drag_zone.cloth_path_end = None
+    mesh.clear_geometry()
+    mesh.from_pydata(vertices, [], faces + [tuple(reversed(range(12))), tuple(range(12, 24))])
+    mesh.update()
+    bpy.context.view_layer.update()
+    assert bpy.ops.ssmt.drag_cloth_path(empty_name=zone.name, action="CREATE") == {"FINISHED"}
+    start = zone.ssmt_drag_zone.cloth_path_start
+    end = zone.ssmt_drag_zone.cloth_path_end
+    path_objects.extend((start, end))
+    assert abs(start.location.z) < 1e-5 and abs(end.location.z - .75) < 1e-5
     print(
         json.dumps(
             {
@@ -167,6 +180,7 @@ try:
                 "unfinished_label_removed": True,
                 "per_zone_direction": True,
                 "editable_arrow_endpoints": True,
+                "closed_proxy_arrow": True,
             },
             ensure_ascii=False,
         ),

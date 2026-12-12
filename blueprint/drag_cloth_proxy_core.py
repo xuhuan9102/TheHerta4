@@ -53,7 +53,7 @@ def _polygon_center(hull):
     return reference + np.sum((points + following) * cross[:, None], axis=0) / (6 * area), area
 
 
-def section_hull(triangles, level, hint, span=None):
+def section_hull(triangles, level, hint, span=None, previous_area=None):
     # Shift off any exact coplanar vertices to keep each cut segment two-ended.
     heights = triangles[:, :, 2] - (level + 2e-8)
     hits = (heights.min(1) < 0) & (heights.max(1) > 0)
@@ -70,7 +70,7 @@ def section_hull(triangles, level, hint, span=None):
     samples = cross[representatives]
     options = []
     for component in _components(edges[:, [0, 1, 1]], len(keys)):
-        if len(component) < 6:
+        if len(component) < 3:
             continue
         hull = convex_polygon(samples[component])
         if len(hull) < 3:
@@ -80,7 +80,22 @@ def section_hull(triangles, level, hint, span=None):
             options.append((np.linalg.norm(midpoint - hint), midpoint, hull))
     if not options:
         raise ProxySectionCoverageError(f"高度 {level:.4f} 处没有可用的碰撞体轮廓")
+    # Near a fork a small secondary loop can be closer to the centre
+    # than either leg. Prefer a continuation of the previous contour
+    # when one is available, but still allow a genuine taper at a tip.
+    if previous_area is not None and len(options) > 1:
+        continuous = [item for item in options if _polygon_center(item[2])[1] >= .12*previous_area]
+        options = continuous or options
     _, midpoint, hull = min(options, key=lambda option: option[0])
+    # On a double-walled collider the nearest centre may belong to the
+    # lining. Use its enclosing contour, without joining adjacent limbs.
+    for _, candidate_center, candidate in options:
+        if candidate is hull:
+            continue
+        edge = np.roll(candidate, -1, axis=0) - candidate
+        outward = unit(edge[:, [1, 0]] * [1, -1])
+        if np.all(hull @ outward.T <= (candidate * outward).sum(1) + 1e-7):
+            midpoint, hull = candidate_center, candidate
     if span is not None:
         nearby = [polygon for distance, _, polygon in options if distance < span]
         if len(nearby) > 1:
@@ -88,7 +103,15 @@ def section_hull(triangles, level, hint, span=None):
             midpoint, _ = _polygon_center(hull)
     delta = np.roll(hull, -1, axis=0) - hull
     normals = unit(delta[:, [1, 0]] * [1, -1])
-    return midpoint, np.column_stack((normals, -np.sum(normals * hull, axis=1)))
+    # Each hull corner came from one triangle edge. Keep its two endpoints
+    # so the runtime can reconstruct the cut on the *posed* collision mesh.
+    edge_at = {tuple(point): i for i, point in enumerate(cross)}
+    corners = np.array([edge_at[tuple(point)] for point in hull])
+    face = np.flatnonzero(hits)[f]
+    sources = np.column_stack((3*face + e, 3*face + (e+1) % 3))[corners]
+    return midpoint, np.column_stack((normals, -np.sum(normals * hull, axis=1))), (
+        hull, sources, t[corners], level + 2e-8,
+    )
 
 
 class BodySections:
@@ -99,21 +122,23 @@ class BodySections:
         self.spokes = spokes
         theta = np.arange(spokes) * TAU / spokes
         rays = np.column_stack((np.cos(theta), np.sin(theta)))
-        center, radii = [], []
+        center, radii, cuts = [], [], []
         levels = self.heights[::-1] if extend_lower else self.heights
         garment_bottom = cloth[:, 2].min()
         max_step = max(.025, 3 * (self.heights[1] - self.heights[0]))
         released = False
+        previous_area = None
         for index, level in enumerate(levels):
             if released:
                 center.append(center[-1])
                 radii.append(radii[-1])
+                cuts.append(cuts[-1])
                 continue
             nearest = np.argsort(np.abs(cloth[:, 2] - level))[:max(12, len(cloth) // 8)]
             hint = np.median(cloth[nearest, :2], axis=0) if span is None else np.median(cloth[:, :2], axis=0)
             try:
                 try:
-                    midpoint, eq = section_hull(triangles, level, hint, span)
+                    midpoint, eq, cut = section_hull(triangles, level, hint, span, previous_area)
                 except ProxySectionCoverageError:
                     if not fit_ends or index not in (0, len(levels) - 1):
                         raise
@@ -122,14 +147,14 @@ class BodySections:
                     # sampling interval. Keep its height and use an inner contour.
                     for sample in (level + .25 * (adjacent - level), adjacent):
                         try:
-                            midpoint, eq = section_hull(triangles, sample, hint, span)
+                            midpoint, eq, cut = section_hull(triangles, sample, hint, span, previous_area)
                             break
                         except ProxySectionCoverageError:
                             continue
                     else:
                         raise
                 if extend_lower and center and np.linalg.norm(midpoint - center[-1]) > max_step:
-                    midpoint, eq = section_hull(triangles, level, center[-1], span)
+                    midpoint, eq, cut = section_hull(triangles, level, center[-1], span, previous_area)
                     if np.linalg.norm(midpoint - center[-1]) > max_step:
                         raise ValueError(f"Body contour branches away at guide height {level:.4f}")
             except ValueError:
@@ -139,17 +164,36 @@ class BodySections:
                     released = True
                     center.append(center[-1])
                     radii.append(radii[-1])
+                    cuts.append(cuts[-1])
                     continue
                 raise
             direction = rays @ eq[:, :2].T
             slack = -(eq[:, :2] @ midpoint + eq[:, 2])
-            radii.append(np.min(np.divide(slack, direction, out=np.full_like(direction, np.inf), where=direction > 1e-9), axis=1))
+            distances = np.divide(slack, direction, out=np.full_like(direction, np.inf), where=direction > 1e-9)
+            radii.append(distances.min(axis=1))
+            hull, sources, t, height = cut
+            previous_area = _polygon_center(hull)[1]
+            # Several collinear segments can lie on the same supporting
+            # line. Bind to the actual segment containing the ray hit, not
+            # the first minimum plane (which can be a whole panel away).
+            edge = np.roll(hull, -1, axis=0) - hull
+            delta = (midpoint + rays * radii[-1][:, None])[:, None] - hull
+            projection = np.einsum("ijk,jk->ij", delta, edge) / np.maximum((edge*edge).sum(1), 1e-20)
+            along = np.clip(projection, 0, 1)
+            residual = delta - along[:, :, None]*edge
+            a = np.einsum("ijk,ijk->ij", residual, residual).argmin(1)
+            b = (a + 1) % len(hull)
+            u = along[np.arange(spokes), a]
+            cuts.append((np.c_[sources[a], sources[b]],
+                         np.c_[(1-u)*(1-t[a]), (1-u)*t[a], u*(1-t[b]), u*t[b]], height))
             center.append(midpoint)
         if extend_lower:
             center.reverse()
             radii.reverse()
+            cuts.reverse()
         self.centers = np.array(center)
         self.radii = np.array(radii)
+        self.cuts = cuts
 
     def parameters(self, positions):
         z = positions[:, 2]

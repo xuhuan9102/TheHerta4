@@ -22,6 +22,60 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
+def _audit_live_proxy(root, section_commands, require, component, group, rows, vertex_count):
+    prefix = f"{component}_G{group}_"
+    suffix = component.removeprefix("ResourceSSMTCloth_")
+
+    def buffer(name):
+        fields = require(prefix + name, format="R32G32B32A32_FLOAT")
+        return np.fromfile(root / fields["filename"], "<f4")
+
+    shader = require(f"CustomShaderSSMTClothG{group}ProxySolve_s1_{suffix}")
+    source = (root / shader["cs"]).read_text("utf8")
+    definitions = dict(re.findall(r"(?m)^#define PROXY_(\w+) (\d+)$", source))
+    branches, count, sides, levels = (int(definitions.get(k, 0)) for k in ("BRANCHES", "COUNT", "SIDES", "LEVELS"))
+    if (branches not in (1, 2) or not 8 <= sides <= 32 or count % sides
+            or not sides * 4 <= count <= 768 or levels < 2):
+        raise ValueError(f"Invalid live proxy dimensions: {prefix}")
+    nodes = buffer("ProxyNodes").reshape(branches, count, 2, 4)
+    cuts = buffer("ProxyBody").reshape(branches, levels, sides, 3, 4)
+    followers = buffer("ProxyFollowers").reshape(branches, len(rows), 3, 4)
+    ids = cuts[..., 0, :].view("<u4")
+    weights = cuts[..., 1, :]
+    binding = followers[:, :, 0]
+    if (ids.max() >= vertex_count or not np.isfinite(cuts[..., 1:, :]).all()
+            or weights.min() < 0 or not np.allclose(weights.sum(-1), 1, atol=2e-5)):
+        raise ValueError(f"Invalid proxy body cuts: {prefix}")
+    if (not np.isfinite(nodes).all() or not np.isfinite(followers).all()
+            or np.any(binding[..., 0] != np.floor(binding[..., 0]))
+            or np.any((binding[..., 0] < 0) | (binding[..., 0] >= count - sides))
+            or np.any((binding[..., 1:] < 0) | (binding[..., 1:] > 1))
+            or not np.allclose(binding[..., 3].sum(0), 1, atol=2e-5)):
+        raise ValueError(f"Invalid proxy node or follower data: {prefix}")
+    for slot in (1, 2):
+        pose = f"{prefix}ProxyPose_s{slot}"
+        contact = f"{prefix}ProxyContact_s{slot}"
+        require(pose, array=branches*count*5, format="R32G32B32A32_FLOAT", type="RWBuffer")
+        require(contact, array=len(rows), format="R32G32B32A32_FLOAT", type="RWBuffer")
+        solve = f"CustomShaderSSMTClothG{group}ProxySolve_s{slot}_{suffix}"
+        apply = f"CustomShaderSSMTClothG{group}Apply_s{slot}_{suffix}"
+        require(solve, dispatch=f"{branches}, 1, 1", cs=shader["cs"])
+        require(apply, dispatch=f"{(len(rows)+127)//128}, 1, 1")
+        for name, bindings in (
+            (solve, {"cs-t24": component + "_NativeInput", "cs-t28": prefix + "ProxyNodes",
+                     "cs-t29": prefix + "ProxyBody", "cs-u0": pose}),
+            (apply, {"cs-t28": prefix + "ProxyRows", "cs-t29": prefix + "ProxyFollowers",
+                     "cs-t30": pose, "cs-t82": prefix + "Config", "cs-u1": contact,
+                     "cs-u0": f"{component}_Write_s{slot}"}),
+        ):
+            if not all(f"{key} = ref {value}" in section_commands[name] for key, value in bindings.items()):
+                raise ValueError(f"Invalid live proxy binding: {name}")
+        commands = section_commands[f"CommandListSSMTClothG{group}Simulate_s{slot}_{suffix}"]
+        if commands[-2:] != ["run = " + solve, "run = " + apply]:
+            raise ValueError(f"Missing live proxy solve before display: {prefix}")
+    return {"proxy_rows": len(rows), "proxy_particles": branches*count, "proxy_branches": branches}
+
+
 def _audit_proxy(root, sections, section_commands, require, component, group, vertex_count):
     prefix = f"{component}_G{group}_"
     if prefix + "ProxyTrack" not in sections and prefix + "ProxyRows" not in sections:
@@ -29,6 +83,10 @@ def _audit_proxy(root, sections, section_commands, require, component, group, ve
     rows = np.fromfile(root / require(prefix + "ProxyRows", format="R32_UINT")["filename"], "<u4")
     if not len(rows) or rows.max() >= vertex_count or len(np.unique(rows)) != len(rows):
         raise ValueError(f"Invalid proxy display rows: {prefix}")
+    if prefix + "ProxyNodes" in sections:
+        if prefix + "ProxyTrack" in sections:
+            raise ValueError(f"Mixed live and sampled proxies: {prefix}")
+        return _audit_live_proxy(root, section_commands, require, component, group, rows, vertex_count)
     track = np.fromfile(root / require(prefix + "ProxyTrack", format="R32G32B32A32_FLOAT")["filename"], "<f4")
     entries = len(rows) * 16
     samples, remainder = divmod(len(track), entries)
@@ -172,24 +230,27 @@ def audit(root, *, compile_shaders=False, cloth_only=False):
         if len(config) < 16 or not np.isfinite(config).all():
             raise ValueError(f"Invalid garment config: {name}")
         p, v = (int(x) for x in config[0, :2])
-        if not (0 < p <= 2450 and v >= p):
+        if not (0 < p <= 2450 and v > 0) or (v < p and prefix + "ProxyNodes" not in sections):
             raise ValueError(f"Invalid proxy/display counts: {name}")
-        mix = require(prefix + "SkinMix", format="R32_FLOAT")
-        mix_path = Path(mix["filename"])
-        mix_path = mix_path if mix_path.is_absolute() else root / mix_path
-        values = np.fromfile(mix_path, "<f4")
-        if len(values) != p or not np.isfinite(values).all() or np.any((values < 0) | (values > 1)):
-            raise ValueError(f"Invalid leg mix field: {prefix}")
         sliding = bool(config[14, 3] == 2)
         shorts += int(sliding)
-        for slot in (1, 2):
-            for tag, count in (("FrozenMesh", p), ("FrozenDisplay", v)):
-                require(prefix + f"{tag}_s{slot}", array=count, format="R32G32B32A32_FLOAT")
-            if sliding:
-                require(prefix + f"ShortsBinding_s{slot}", array=p*17, format="R32G32B32A32_FLOAT")
-            for tag in ("Particles", "Weights"):
-                require(prefix + f"{tag}_s{slot}", array=p, stride=32, type="RWStructuredBuffer")
         proxy = _audit_proxy(root, sections, section_commands, require, component, group, v)
+        if proxy.get("proxy_particles", p) != p:
+            raise ValueError(f"Live proxy count disagrees with config: {name}")
+        if "proxy_particles" not in proxy:
+            mix = require(prefix + "SkinMix", format="R32_FLOAT")
+            mix_path = Path(mix["filename"])
+            mix_path = mix_path if mix_path.is_absolute() else root / mix_path
+            values = np.fromfile(mix_path, "<f4")
+            if len(values) != p or not np.isfinite(values).all() or np.any((values < 0) | (values > 1)):
+                raise ValueError(f"Invalid leg mix field: {prefix}")
+            for slot in (1, 2):
+                for tag, count in (("FrozenMesh", p), ("FrozenDisplay", v)):
+                    require(prefix + f"{tag}_s{slot}", array=count, format="R32G32B32A32_FLOAT")
+                if sliding:
+                    require(prefix + f"ShortsBinding_s{slot}", array=p*17, format="R32G32B32A32_FLOAT")
+                for tag in ("Particles", "Weights"):
+                    require(prefix + f"{tag}_s{slot}", array=p, stride=32, type="RWStructuredBuffer")
         garments.append(dict(group=int(group), particles=p, vertices=v, shorts=sliding, **proxy))
         if component in components:
             continue

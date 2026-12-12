@@ -1,10 +1,11 @@
-"""Bake continuous cloth tracks in garment bind space."""
+"""Build rest topology and live body bindings for the GPU cloth proxy."""
 
 import numpy as np
 
 from .drag_cloth_proxy_core import (
     BodySections, Followers, ProxySectionCoverageError, SleeveSolver, islands, local_frames, unit,
 )
+from .drag_cloth_path import proxy_rim
 
 
 class ProxyRenderStretch:
@@ -136,74 +137,6 @@ class ProxyRenderStretch:
         return unit(rotated)
 
 
-class ProxyBodyContact:
-    """Resolve contact against actual body faces after expanding the sleeve followers."""
-
-    def __init__(self, positions, normals, body_faces):
-        from mathutils.bvhtree import BVHTree
-
-        self.tree_type = BVHTree
-        rows = np.unique(body_faces)
-        self.body = self._tree(positions[rows], np.searchsorted(rows, body_faces).tolist())
-        a, b, c = np.moveaxis(positions[body_faces], 1, 0)
-        self.points = a
-        self.normals = unit(np.cross(b - a, c - a))
-        reverse = np.einsum("ij,ij->i", self.normals, normals[body_faces].sum(axis=1)) < 0
-        self.normals[reverse] *= -1
-
-    def limit_lift(self, points, rows, gap):
-        limited = points.copy()
-        for row in rows:
-            nearest, _, face, distance = self.body.find_nearest(points[row], .12)
-            if nearest is None or distance <= gap:
-                continue
-            offset = points[row] - np.asarray(nearest)
-            if np.dot(offset, self.normals[face]) > 0:
-                limited[row] -= offset * (.75 * (1 - gap / distance))
-        return limited
-
-    def _tree(self, positions, faces):
-        return self.tree_type.FromPolygons(positions.tolist(), faces, all_triangles=True)
-
-    def apply(self, positions, normals, stretch, rigid_groups, surface_gap):
-        faces = stretch.faces.tolist()
-        current = positions
-        best = positions
-        best_count = float("inf")
-        passes = 36
-        for iteration in range(passes + 1):
-            hits = self._tree(current, faces).overlap(self.body)
-            if not hits:
-                best = current
-                break
-            cloth, body = np.asarray(hits, dtype=int).T
-            count = len(np.unique(cloth))
-            if count < best_count:
-                best, best_count = current, count
-            if iteration == passes:
-                break
-            vertices = stretch.faces[cloth]
-            normal = self.normals[body]
-            distance = np.einsum("ijk,ik->ij", current[vertices] - self.points[body, None], normal)
-            push = np.clip(surface_gap - distance, 0, .013)
-            offsets = np.zeros_like(stretch.rest)
-            counts = np.zeros(len(stretch.rest))
-            welded = stretch.weld[vertices].ravel()
-            np.add.at(offsets, welded, (normal[:, None] * push[:, :, None]).reshape(-1, 3))
-            np.add.at(counts, welded, (push > 0).ravel())
-            correction = 1.1 * offsets / np.maximum(counts, 1)[:, None]
-            for group in rigid_groups:
-                active = group[counts[group] > 0]
-                if len(active):
-                    correction[group] = correction[active].mean(axis=0)
-            current = current + correction[stretch.weld]
-            if iteration % 3 == 2:
-                current, _ = stretch.apply(current, normals)
-        if best is positions:
-            return positions, normals
-        return best, stretch.transport_normals(positions, best, normals)
-
-
 def _rigid_islands(vertices, labels, axial_only):
     span = np.ptp(vertices[:, 2])
     rigid = []
@@ -238,9 +171,29 @@ def _proxy_guides(body, vertices, lower, upper, motion, labels, rigid):
                 if guides is not None:
                     separation = np.abs(guides[0].centers[:, 0] - guides[1].centers[:, 0])
                     if np.count_nonzero(separation > .06 * span) >= 6:
+                        transition = .35
+                        if np.any(separation < .02 * span):
+                            # Above the fork each leg needs its own half of
+                            # the common contour. With a shared centre the
+                            # angle flips by pi across the middle seam.
+                            split = []
+                            for sign, subset in ((-1, half), (1, ~half)):
+                                keep = np.flatnonzero((body[..., 0].mean(1) - center)*sign >= 0)
+                                try:
+                                    guide = BodySections(body[keep], vertices[subset], lower-.001,
+                                                         upper+.001, 64, fit_ends=True)
+                                except ProxySectionCoverageError:
+                                    break
+                                guide.cuts = [(3*keep[ids//3]+ids%3, blend, height)
+                                              for ids, blend, height in guide.cuts]
+                                split.append(guide)
+                            if len(split) == 2:
+                                guides = tuple(split)
+                                transition = .84
                         # The shared fabric above the fork blends smoothly. A rigid
                         # island always follows the same leg along its entire track.
-                        t = np.clip(.5 + (vertices[:, 0] - center) / (.35 * (right - left)), 0, 1)
+                        width = .35 + (transition-.35)*np.clip((vertices[:,2]-lower)/span*6-4,0,1)
+                        t = np.clip(.5 + (vertices[:, 0] - center) / (width * (right - left)), 0, 1)
                         t = t * t * (3 - 2 * t)
                         for label in rigid:
                             piece = labels == label
@@ -249,7 +202,7 @@ def _proxy_guides(body, vertices, lower, upper, motion, labels, rigid):
 
     if motion == "track":
         span = float(np.max(np.linalg.norm(vertices[:, :2] - np.median(vertices[:, :2], axis=0), axis=1)))
-        guide = BodySections(body, vertices, lower - .001, upper + .001, 64, span, extend_lower=True)
+        guide = BodySections(body, vertices, lower - .001, upper + .001, 64, span, extend_lower=True, fit_ends=True)
     else:
         guide = sections(vertices)
     return (guide,), (np.ones(len(vertices)),)
@@ -301,25 +254,6 @@ def _same_limb(body, vertices, faces):
     return (body[:, :, 0].mean(axis=1) - middle) * direction > 0
 
 
-def _smooth_branch_skin(weights, mesh, flexible):
-    # Average the sharp donor changes across short cloth edges, including UV seams.
-    support = np.flatnonzero(weights.any(axis=0))
-    field = np.zeros((len(mesh.rest), len(support)), dtype=weights.dtype)
-    np.add.at(field, mesh.weld, weights[:, support])
-    field /= mesh.counts
-    left, right = mesh.edges.T
-    influence = np.exp(-mesh.edge_lengths / .008)
-    count = (np.bincount(left, influence, minlength=len(field))
-             + np.bincount(right, influence, minlength=len(field)))[:, None]
-    for _ in range(10):
-        neighbors = np.zeros_like(field)
-        np.add.at(neighbors, left, influence[:, None] * field[right])
-        np.add.at(neighbors, right, influence[:, None] * field[left])
-        average = np.divide(neighbors, count, out=field.copy(), where=count > 1e-6)
-        field = .4 * field + .6 * average
-    weights[np.ix_(flexible, support)] = field[mesh.weld[flexible]]
-
-
 class CompressionPath:
     def __init__(self, rest, faces, start, end, branched):
         self.direction = unit(end - start)
@@ -369,158 +303,165 @@ class CompressionPath:
         return points + correction[:, None] * self.direction
 
 
-def bake_limb_track(positions, normals, faces, body_faces, weights, bones, path, base, compression_frame=None,
-                    *, surface_gap=.001):
-    from mathutils.kdtree import KDTree
+def _body_bindings(guide, body_faces, base, sides):
+    # Two cut edges per sample, four live vertices. Outside the connected
+    # limb keep the last contour and the axial distance beyond it.
+    data = np.zeros((len(guide.heights), sides, 3, 4), "<f4")
+    columns = np.arange(sides) * guide.spokes // sides
+    for i, (ids, weights, height) in enumerate(guide.cuts):
+        data[i, :, 0].view("<u4")[:] = body_faces.ravel()[ids[columns]] + base
+        data[i, :, 1] = weights[columns]
+        data[i, :, 2, 0] = guide.heights[i] - height
+    return data
 
+
+def build_limb_proxy(positions, normals, faces, body_faces, path, base, *,
+                     motion, paths, runtime_count, min_span=.05, surface_gap=.001, budget=2450):
+    """Export only rest particles, body cuts and bilinear follower coordinates."""
     rows = np.unique(faces)
+    if np.intersect1d(rows, body_faces).size:
+        raise ValueError("衣物与碰撞体不能使用相同顶点")
+    used = np.union1d(rows, body_faces)
+    if not np.isfinite(positions[used]).all() or not np.isfinite(normals[used]).all():
+        raise ValueError("衣物或碰撞体含有非有限坐标或法线")
     faces = np.searchsorted(rows, faces)
     origin, endpoint = np.asarray(path, float)
     distance = float(np.linalg.norm(origin - endpoint))
+    if not np.isfinite(distance) or distance < 1e-6:
+        raise ValueError("穿脱行程必须有效")
     axis = (origin - endpoint) / distance
-    side = np.eye(3)[int(np.argmin(np.abs(axis)))]
-    motion = "track"
-    if compression_frame is not None:
-        origin = positions[rows].mean(axis=0)
-        axis, side = np.array(compression_frame, dtype=float)
-        axis /= np.linalg.norm(axis)
-        motion = "compress"
+    side = np.eye(3)[0 if abs(axis[0]) < .95 else 1]
     side -= np.dot(side, axis) * axis
     side /= np.linalg.norm(side)
     frame = np.column_stack((side, np.cross(axis, side), axis))
     vertices = (positions[rows] - origin) @ frame
+    rim, opened, _ = proxy_rim(vertices, faces, np.array([0., 0., 1.]), np.zeros(3))
+    rim = rim[np.argsort(np.linalg.norm(vertices[rim], axis=1))]
     body_positions = positions[body_faces]
     body = (body_positions - origin) @ frame
     lo, hi = vertices[:, 2].min(), vertices[:, 2].max()
-    if motion == "compress" and distance >= .97 * (hi - lo):
-        raise ValueError("代理穿脱箭头超过衣物的可压缩行程，可改用沿肢体整体滑移")
+    if hi - lo < 1e-6:
+        raise ValueError("代理沿穿脱方向没有有效长度")
+    axes, ends = {}, {}
+    for zone, _, arrow in paths:
+        vector = arrow[1] - arrow[0]
+        length = float(np.linalg.norm(vector))
+        if not np.isfinite(length) or length < 1e-6 or abs(vector @ axis) < .7*length:
+            raise ValueError("同一代理的穿脱箭头需要沿衣物同一轴向")
+        axes[zone] = (*(vector/length), length)
+        ends[zone] = 1 if vector @ axis < 0 else 2
+    two_ends = 2 in ends.values()
+    if two_ends:
+        distance = (hi-lo) * (1-min_span)
+        if any(value[3] > distance + 1e-6 for value in axes.values()):
+            raise ValueError("穿脱箭头超过双端可用长度，请缩短行程或减小双端最小保留长度")
+    elif motion == "compress" and distance >= .97 * (hi - lo):
+        raise ValueError(
+            f"代理穿脱箭头超过衣物可压缩长度（行程 {distance:.4f}，上限 {(hi-lo)*.97:.4f}），"
+            "可改用沿肢体整体滑移"
+        )
     lower = lo if motion == "compress" else lo - distance
     labels = islands(vertices, faces)
     rigid = _rigid_islands(vertices, labels, axial_only=motion == "compress")
+    # A hoop must wrap the whole sleeve. Binding it to a single patch at its
+    # centre would swing the far side through the limb on flexion.
+    rigid = [label for label in rigid if not _sliding_hoop(vertices[labels == label], distance)]
     same_limb = _same_limb(body_positions, positions[rows], faces)
-    hoop_guide = None
-    if motion == "track" and _sliding_hoop(vertices, distance):
-        try:
-            hoop_guide = BodySections(body[same_limb], vertices, lower - .002, hi + .002, 64, fit_ends=True)
-        except ProxySectionCoverageError:
-            pass
-    if hoop_guide is None:
-        try:
-            guides, guide_weights = _proxy_guides(body[same_limb], vertices, lower, hi, motion, labels, rigid)
-        except ProxySectionCoverageError:
-            if same_limb.all():
-                raise
-            guides, guide_weights = _proxy_guides(body, vertices, lower, hi, motion, labels, rigid)
-            same_limb[:] = True
-    else:
-        guides, guide_weights = (), ()
-    source_normals = normals[rows] @ frame
-    branched = len(guides) > 1
-    followers = []
+    try:
+        guides, guide_weights = _proxy_guides(body[same_limb], vertices, lower, hi, motion, labels, rigid)
+    except ProxySectionCoverageError:
+        if same_limb.all():
+            raise
+        guides, guide_weights = _proxy_guides(body, vertices, lower, hi, motion, labels, rigid)
+        same_limb[:] = True
+
+    # One independent D3D11 thread group per sleeve. Even two branches fit
+    # the shared budget, and all Jacobi sweeps stay in group memory.
+    capacity = max(64, int(budget)) // len(guides)
+    sides = 32 if capacity >= 384 else 16 if capacity >= 128 else 8
+    rings = min(24, capacity // sides)
+    nodes, bindings, followers = [], [], []
     for guide, influence in zip(guides, guide_weights):
-        clearance = float(np.clip(np.median(guide.gap(vertices[influence >= .5])), surface_gap, surface_gap + .01))
-        solver = SleeveSolver(guide, lo, hi, 15, 40, clearance, distance, 0.0, motion)
-        follow = Followers(vertices, labels, solver, rigid)
-        local_normals = np.einsum("ni,nij->nj", source_normals, follow.rest_frames)
-        followers.append((solver, follow, local_normals, influence[:, None]))
-    binding_islands = [np.flatnonzero(labels == label) for label in rigid]
-    if motion == "track":
-        # A short garment sliding over a long path follows one skin frame per
-        # piece. Changing its bones independently at each vertex tears the hem.
-        for label in np.unique(labels):
-            piece = np.flatnonzero(labels == label)
-            if label not in rigid and np.ptp(vertices[piece, 2]) < .4 * distance:
-                binding_islands.append(piece)
-    stretch = ProxyRenderStretch(positions[rows], faces, area_ratio=.45 if branched else .3)
-    contact = ProxyBodyContact(positions, normals, body_faces)
-    rigid_groups = [np.unique(stretch.weld[labels == label]) for label in rigid]
-    flexible = np.flatnonzero(~np.isin(labels, rigid))
-    compression = CompressionPath(positions[rows], faces, *path, branched) if motion == "compress" else None
-    hardware = np.flatnonzero(np.isin(labels, rigid)) if branched else np.empty(0, int)
-    if compression:
-        compression.grip[hardware] = 0
-    hoops = []
-    if branched:
-        for part in binding_islands:
-            if _sliding_hoop(vertices[part], distance):
-                branch = int(np.argmax([influence[part].mean() for influence in guide_weights]))
-                hoops.append((part, guides[branch]))
-    if hoop_guide is not None:
-        binding_islands = [np.arange(len(rows))]
-        rigid_groups = [np.arange(len(stretch.rest))]
-    body_rows = np.unique(body_faces[same_limb])
-    used_bones = bones[body_rows][weights[body_rows] > 0]
-    if not len(used_bones):
-        raise ValueError("沿肢体整体滑移的碰撞体没有有效蒙皮权重")
-    palette_size = int(used_bones.max()) + 1
-    tree = KDTree(len(body_rows))
-    for row in body_rows:
-        tree.insert(positions[row], int(row))
-    tree.balance()
-    row_indices = np.arange(len(rows))
-    samples = 17
-    track = np.zeros((samples, len(rows), 4, 4), "<f4")
-    neighbor_count = min(8, len(body_rows))
-    for index, level in enumerate(np.linspace(0, 1, samples)):
-        mesh = np.zeros_like(vertices)
-        display_normals = np.zeros_like(vertices)
-        if hoop_guide is not None:
-            mesh, display_normals = _move_hoop(vertices, source_normals, hoop_guide, distance, level, surface_gap)
-        else:
-            for solver, follow, local_normals, influence in followers:
-                for _ in solver.advance(level):
-                    pass
-                clearance = surface_gap * min(level * 4, 1) if level else None
-                surface = follow.publish(solver.current, clearance)
-                mesh += influence * surface
-                patches = local_frames(solver.current[follow.ids], follow.u, follow.v)
-                display_normals += influence * np.einsum("nij,nj->ni", patches, local_normals)
-        for part, guide in hoops:
-            center = vertices[part, 2].mean()
-            travel = distance * np.clip((center - lo) / (hi - lo), 0, 1)
-            mesh[part], display_normals[part] = _move_hoop(vertices[part], source_normals[part], guide, travel, level, surface_gap)
-        mesh = mesh @ frame.T + origin
-        display_normals = unit(display_normals @ frame.T)
-        adjusted = compression.apply(mesh, positions[rows], level, display_normals) if compression else mesh
-        adjusted[hardware] = mesh[hardware]
-        if branched and index:
-            gap = surface_gap + .015 + .012 * level
-            adjusted = contact.limit_lift(adjusted, flexible, gap)
-        if compression or hoop_guide is not None:
-            reference = positions[rows] if hoop_guide is not None else mesh
-            display_normals = stretch.transport_normals(reference, adjusted, display_normals)
-        mesh = adjusted
-        if not np.isfinite(mesh).all() or not np.isfinite(display_normals).all():
-            raise ValueError("沿肢体整体滑移生成了无效形变")
-        mesh, display_normals = stretch.apply(mesh, display_normals)
-        if index:
-            mesh, display_normals = contact.apply(mesh, display_normals, stretch, rigid_groups, surface_gap)
-            if compression:
-                held = compression.hold_cuff(mesh, adjusted)
-                display_normals = stretch.transport_normals(mesh, held, display_normals)
-                mesh = held
-        binding_points = mesh.copy()
-        for part in binding_islands:
-            binding_points[part] = mesh[part].mean(axis=0)
-        neighbors = [tree.find_n(point, neighbor_count) for point in binding_points]
-        donors = np.asarray([[row for _, row, _ in group] for group in neighbors])
-        separation = np.asarray([[distance for _, _, distance in group] for group in neighbors])
-        influence = 1 / np.maximum(separation, .002) ** 2
-        donor_weights = weights[donors] * influence[:, :, None]
-        donor_bones = np.where(donor_weights > 0, bones[donors], 0)
-        merged = np.zeros((len(rows), palette_size), np.float32)
-        np.add.at(merged, (row_indices[:, None, None], donor_bones), donor_weights)
-        if branched:
-            # Normalize each donor mix before spreading it to its neighbours.
-            merged /= np.maximum(merged.sum(axis=1, keepdims=True), 1e-8)
-            _smooth_branch_skin(merged, stretch, flexible)
-        picks = np.argsort(-merged, axis=1)[:, :4]
-        values = np.take_along_axis(merged, picks, axis=1)
-        total = values.sum(axis=1, keepdims=True)
-        if np.any(total <= 0):
-            raise ValueError("沿肢体整体滑移无法从碰撞体继承蒙皮")
-        track[index, :, 0, :3] = mesh
-        track[index, :, 1, :3] = display_normals
-        track[index, :, 2, :picks.shape[1]] = picks.astype("<u4").view("<f4")
-        track[index, :, 3, :picks.shape[1]] = values / total
-    return (rows + base).astype("<u4"), track
+        gap = guide.gap(vertices)
+        # Anchor the sleeve near the inner skin. Outer layers retain their
+        # own depth even where a fold presses the inner layer onto the body.
+        near = (influence >= .5) & (gap >= -.003) & ~np.isin(labels, rigid)
+        inner = float(np.quantile(gap[near], .05)) if near.any() else surface_gap
+        clearance = float(np.clip(inner, surface_gap, surface_gap + .01))
+        sleeve = SleeveSolver(guide, lo, hi, rings, sides, clearance, distance, 0., motion)
+        support = Followers(vertices, labels, sleeve, rigid)
+        z = sleeve.rest[:, 2]
+        step = guide.heights[1] - guide.heights[0]
+        weight = np.ones_like(z)
+        if two_ends:
+            weight = sleeve.material
+        elif motion == "compress":
+            # Pin the grab at the arrow start. Spread the gathered length
+            # just beyond the stop so adjacent rings cannot all collapse.
+            grip = np.clip(vertices[rim, 2].mean() if opened else hi, lo + distance/.97, hi)
+            anchor = max(lo, grip - 1.25 * distance)
+            weight = np.clip((z - anchor) / (grip - anchor), 0., 1.)
+        rest = np.empty((len(z), 2, 4), "<f4")
+        rest[:, 0, :3] = sleeve.rest
+        rest[:, 0, 3] = (z - guide.heights[0]) / step
+        travel = np.full_like(z, distance) if two_ends else distance * weight
+        rest[:, 1] = np.column_stack((travel / step, weight, travel, np.full_like(z, clearance - surface_gap)))
+        nodes.append(rest)
+        bindings.append(_body_bindings(guide, body_faces[same_limb], base, sides))
+        follow = np.empty((len(rows), 3, 4), "<f4")
+        follow[:, 0] = np.c_[support.ids[:, 0], support.u, support.v, influence]
+        # Measure thickness in the unwrinkled contact frame. A compressed
+        # quad can tilt almost 90 degrees at a fold and flatten the lining.
+        surface = guide.points(z, sleeve.theta, 0.)
+        contact = local_frames(surface[support.ids], support.u, support.v)
+        center = np.einsum("ni,nij->nj", support.weights, sleeve.rest[support.ids])
+        follow[:, 1, :3] = np.einsum("ni,nij->nj", vertices-center, contact)
+        follow[~support.soft, 1, :3] = support.offset[~support.soft]
+        # Cap interiors and hardware must not be projected onto the tube wall.
+        follow[:, 1, 3] = np.where(support.soft & (gap >= -.003), np.maximum(0., gap-inner), -1.)
+        follow[:, 2, :3] = np.einsum("ni,nij->nj", normals[rows] @ frame, support.rest_frames)
+        # A long render edge is a chord of the body contour. Estimate how
+        # much its midpoint cuts into a curved surface, in sleeve cell units.
+        angle = guide.parameters(vertices)[1]
+        left, right = faces.ravel(), faces[:, [1, 2, 0]].ravel()
+        arc = np.abs((angle[left]-angle[right]+np.pi) % (2*np.pi) - np.pi)
+        arc[(gap[left] < -.003) | (gap[right] < -.003)] = 0.
+        widest = np.zeros(len(rows))
+        np.maximum.at(widest, left, arc)
+        np.maximum.at(widest, right, arc)
+        sagitta = (1-np.cos(.5*np.minimum(widest, .8))) / (2*np.sin(np.pi/sides))
+        follow[:, 2, 3] = support.soft * (1 + sagitta)
+        followers.append(follow)
+    # Grab routing only needs the selected edge, the direction and a valid
+    # support index per render row. No boundary loop or QEM on the render
+    # mesh is required, even when the inner and outer layers join at both ends.
+    config = np.zeros((17, 4), "<f4")
+    particles = len(guides)*rings*sides
+    config[0] = [particles, runtime_count, 0, 1]
+    config[1, 3] = min(len(rim), 128)
+    config[2] = [-.6, .85, surface_gap, .0012]
+    config[3] = [3, 3, .00003, .0008]
+    config[4, 2] = .016
+    config[6] = [*axis, hi-lo]
+    config[7, :3] = side
+    config[7, 3] = (rings-1)/(hi-lo)
+    if two_ends:
+        config[13] = [0, 0, 1, min_span]
+    config[15, 3] = 1
+    followers = np.stack(followers)
+    branch = followers[:, :, 0, 3].argmax(0)
+    mapping = np.full(runtime_count, 0xFFFFFFFF, "<u4")
+    mapping[rows+base] = branch*(rings*sides) + followers[branch, np.arange(len(rows)), 0, 0].astype(int)
+    return {
+        "config": config, "map": mapping,
+        "representatives": (rows[rim[:128]]+base).astype("<u4"),
+        "proxy_opening": opened,
+        "path_controls": {zone: (end, min(axes[zone][3] / distance, 1.)) for zone, end in ends.items()},
+        "path_axes": axes,
+        "proxy_rows": (rows + base).astype("<u4"),
+        "proxy_nodes": np.stack(nodes),
+        "proxy_body": np.stack(bindings),
+        "proxy_followers": followers,
+        "proxy_sides": sides,
+        "proxy_slide": motion == "track",
+    }
