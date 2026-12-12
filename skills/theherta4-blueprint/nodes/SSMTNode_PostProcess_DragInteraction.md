@@ -1,0 +1,24 @@
+# 拖拽交互
+
+`SSMTNode_PostProcess_DragInteraction` · Blender 标签「拖拽交互」
+
+给运行时网格加入抓取、拖拽回弹和戳；可按平台使用碰撞、撕裂、穿脱路径，以及点击、位移和形态键变量。
+
+| 端口 | 新放置时的名称与类型 |
+| --- | --- |
+| 输入 | `Input` · `SSMTSocketPostProcess` |
+| 输出 | `Output` · `SSMTSocketPostProcess` |
+
+## 接线与配置
+
+常接多文件和形态键之后。填写真实 `hash_values`、`mod_namespace`。用 `ssmt.drag_zone_add` 创建区域，定位并调其 `ssmt_drag_zone` 半径／强度，设置包含网格和碰撞网格。需要联动时再启用相应输出（如 `enable_shapekey_drive`）。EFMI 与 ZZMI 家族分支独立，上下拖拽要求 ZZMI 合并骨架。
+
+## 场景与导出产物
+
+单独放置时只新增节点配置。加区域创建 `SSMT_DragZone_<id>` Empty。建立穿脱行程可在 `SSMT_穿脱行程` 创建起点/端点 Empty。权重预览和烘焙处理作用范围，导出写 INI 与 `res/drag_interaction` 等资源。
+
+## 验证
+
+核对 host hash、区域 ID、作用网格、碰撞角色、变量命名空间及蓝图中的形态键映射。只为配线时不要自动生成区域或烘焙。
+
+实现文件为仓库中的 `blueprint/node_postprocess_draginteraction.py`。详细属性见 [RNA 表](../rna.json) 中的 `SSMTNode_PostProcess_DragInteraction`。
