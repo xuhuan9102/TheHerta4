@@ -600,8 +600,8 @@ class M_IniHelper:
             return
 
         # 贴图计划（落盘前联合去重）：Slot 文件名被各游戏后端的
-        # ``add_resource_texture_sections`` 写死进 ini 的 filename 行、不能跟随去重改名，
-        # 所以用 preferred_filename 固定文件名登记到计划，统一在 finalize 落盘一次。
+        # ``add_resource_texture_sections`` 先写进 ini；去重后的名字通过别名表
+        # 在 finalize 中同步回写，统一落盘一次。
         # 这样「基础导出先复制 → 材质转资源pro 清除时删掉 → 收尾又复制」的中间落盘、
         # 重复落盘就不会再发生（用户要求：算完之前不落盘，只最后写一次）。
         try:
@@ -653,9 +653,8 @@ class M_IniHelper:
                 
                 # only overwrite when there is no texture file exists.
                 # 注意：Slot 风格的文件名被各游戏后端的 add_resource_texture_sections 写死进
-                # ini 的 ``filename`` 行（texture_markup_info.mark_filename），不能跟随联合
-                # 去重改名；这里用 preferred_filename 固定名字登记到计划，落盘统一在
-                # finalize 做（不再立即 copy2）。
+                # ini 的 filename 行。登记最终路径映射，让 finalize 同步重写已经生成的
+                # Resource 段；只指定 preferred_filename 并不能阻止计划器复用其它名字。
                 if TextureExportPlan is not None and TextureExportPlan.enabled():
                     if source_path == "":
                         print("Skip missing texture file: " + texture_markup_info.mark_filename)
@@ -670,6 +669,10 @@ class M_IniHelper:
                         overwrite_policy="skip",
                     )
                     if planned:
+                        TextureExportPlan.register_ini_alias(
+                            "Textures/" + texture_markup_info.mark_filename,
+                            "Textures/" + planned,
+                        )
                         print("M_IniHelper: Slot 贴图已登记计划（延迟到最终落盘）: " + planned)
                         continue
                 if not os.path.exists(target_path):

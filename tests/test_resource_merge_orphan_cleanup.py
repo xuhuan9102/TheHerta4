@@ -199,6 +199,35 @@ class OrphanCleanupTests(unittest.TestCase):
         self.assertTrue(kept.exists(), "另一个 ini 的引用也要保护贴图")
         self.assertFalse(orphan.exists())
 
+    def test_missing_reference_warns_and_skips_only_that_ini(self):
+        """缺源贴图时只告警并整份跳过该 ini：不改写、不删重复文件、不中断导出。"""
+        kept = self._write("Textures/b.dds", b"kept-dds")
+        duplicate = self._write("Textures/b_copy.dds", b"kept-dds")
+        orphan = self._write("Textures/a.dds", b"orphan-dds")
+        (self.mod_root / "One.ini").write_text(
+            "[ResourceB]\nfilename = Textures/b.dds\n\n"
+            "[ResourceBCopy]\nfilename = Textures/b_copy.dds\n",
+            encoding="utf-8",
+        )
+        broken = self.mod_root / "Two.ini"
+        broken_text = "[ResourceMissing]\nfilename = Textures/missing.dds\n"
+        broken.write_text(broken_text, encoding="utf-8")
+
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            self._node(True).execute_postprocess(str(self.mod_root))
+        output = buffer.getvalue()
+
+        self.assertIn("WARNING", output)
+        self.assertIn("Two.ini", output, "告警要带 ini 路径")
+        self.assertIn("missing.dds", output, "告警要带缺失的文件名")
+        self.assertEqual(
+            broken.read_text(encoding="utf-8"), broken_text, "缺图 ini 应原样保留，不被改写"
+        )
+        self.assertTrue(kept.exists())
+        self.assertFalse(duplicate.exists(), "其它 ini 的重复贴图照常合并删除")
+        self.assertFalse(orphan.exists())
+
     # -- 失败与进度 ------------------------------------------------------
     def test_delete_failure_is_silent_and_counted(self):
         """删除抛 OSError 时静默、文件保留、计数 0、不中断。"""

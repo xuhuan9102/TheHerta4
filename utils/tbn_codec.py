@@ -26,14 +26,15 @@ class TBNCodec:
             shape (N, 3) 的 float32 单位法线向量
         """
         assert data.ndim == 2 and data.shape[1] == 2, 'Array must be 2D with shape (N, 2)'
-        x, y = data.T
+        # Do not mutate the caller's encoded fields while unfolding.
+        x, y = data.copy().T
 
         z = 1.0 - numpy.abs(x) - numpy.abs(y)
         mask = z < 0.0
 
         old_xf = x.copy()
-        x[mask] = (1.0 - numpy.abs(y[mask])) * numpy.sign(old_xf[mask])
-        y[mask] = (1.0 - numpy.abs(old_xf[mask])) * numpy.sign(y[mask])
+        x[mask] = (1.0 - numpy.abs(y[mask])) * numpy.where(old_xf[mask] >= 0, 1.0, -1.0)
+        y[mask] = (1.0 - numpy.abs(old_xf[mask])) * numpy.where(y[mask] >= 0, 1.0, -1.0)
 
         data = numpy.stack([x, y, z], axis=1)
         data /= numpy.linalg.norm(data, axis=1, keepdims=True).clip(1e-8)
@@ -55,8 +56,8 @@ class TBNCodec:
 
         mask = n[:, 2] < 0
         n_fold = n.copy()
-        n_fold[mask, 0] = (1.0 - numpy.abs(n[mask, 1])) * numpy.sign(n[mask, 0])
-        n_fold[mask, 1] = (1.0 - numpy.abs(n[mask, 0])) * numpy.sign(n[mask, 1])
+        n_fold[mask, 0] = (1.0 - numpy.abs(n[mask, 1])) * numpy.where(n[mask, 0] >= 0, 1.0, -1.0)
+        n_fold[mask, 1] = (1.0 - numpy.abs(n[mask, 0])) * numpy.where(n[mask, 1] >= 0, 1.0, -1.0)
 
         return n_fold[:, :2]
 
@@ -178,7 +179,8 @@ class TBNCodec:
         denom = numpy.abs(cos_theta) + numpy.abs(sin_theta)
         safe_denom = numpy.where(denom > 1e-8, denom, 1.0)
         u_t = numpy.where(denom > 1e-8, cos_theta / safe_denom, 0.0)
-        t = 1 - (1 - u_t) / 2.0
+        # Endfield VS reconstructs cos on the diamond as 1 - 2*abs(t).
+        t = (1 - u_t) / 2.0
 
         s = numpy.where(sin_theta == 0.0, 1.0, numpy.sign(sin_theta))
         t = numpy.copysign(t, s)
@@ -243,8 +245,24 @@ class TBNCodec:
         assert numpy.issubdtype(tangents.dtype, numpy.floating), 'Tangents must have floating dtype'
         assert numpy.issubdtype(bitangent_signs.dtype, numpy.floating), 'Bitangent signs must have floating dtype'
 
+        if len(normals) != len(tangents) or len(normals) != len(bitangent_signs):
+            raise ValueError('TBN arrays must have matching lengths')
+        for label, vectors in (('normal', normals), ('tangent', tangents)):
+            invalid = ~numpy.isfinite(vectors).all(axis=1) | (numpy.linalg.norm(vectors, axis=1) < 1e-8)
+            if invalid.any():
+                raise ValueError(f'Invalid EFMI {label} at corners {numpy.flatnonzero(invalid)[:8].tolist()}')
+        if not numpy.isfinite(bitangent_signs).all() or not numpy.isin(bitangent_signs, (-1.0, 1.0)).all():
+            raise ValueError('EFMI bitangent signs must be -1 or +1')
+
         encoded_normals = TBNCodec.oct_encode_vector(normals)
-        encoded_tangents = TBNCodec.encode_tangents(tangents, normals)
+        # The GPU builds its tangent basis from the quantized normal. Computing
+        # the angle against the unquantized basis amplifies error near diagonals.
+        quantized_xy = numpy.rint(encoded_normals * 511.0) / 511.0
+        decoded_normals = TBNCodec.oct_decode_vector(quantized_xy)
+        projected = tangents - numpy.sum(tangents * decoded_normals, axis=1, keepdims=True) * decoded_normals
+        if (numpy.linalg.norm(projected, axis=1) < 1e-8).any():
+            raise ValueError('EFMI tangent is parallel to its normal')
+        encoded_tangents = TBNCodec.encode_tangents(projected, decoded_normals)
 
         packed_flags = numpy.ones(len(bitangent_signs))
         sign_flags = (bitangent_signs + 1) * 0.5

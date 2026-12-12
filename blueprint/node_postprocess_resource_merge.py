@@ -226,14 +226,15 @@ class SSMTNode_PostProcess_ResourceMerge(SSMTNode_PostProcess_Base):
         try:
             from ..common.texture_export_plan import TextureExportPlan
 
-            if TextureExportPlan.enabled() and TextureExportPlan.has_pending():
+            if TextureExportPlan.enabled():
                 plan_stats = TextureExportPlan.finalize(mod_export_path)
                 print(
                     "[ResourceMerge] 贴图计划落盘完成: "
                     + " ".join(f"{key}={value}" for key, value in plan_stats.items())
                 )
-        except Exception as exc:
-            print(f"[ResourceMerge] 贴图计划落盘失败（继续原有去重）: {exc}")
+        except ImportError:
+            # Older/cropped installations can run without the optional planner.
+            pass
 
         ini_files = glob.glob(os.path.join(mod_export_path, "*.ini"))
         print(f"[ResourceMerge] 找到 {len(ini_files)} 个ini文件: {ini_files}")
@@ -269,6 +270,7 @@ class SSMTNode_PostProcess_ResourceMerge(SSMTNode_PostProcess_Base):
         file_hash_to_first_ref = {}
         files_to_delete: dict[str, str] = {}
         pixel_primary_filename = {}
+        missing_resources = []
 
         for entry in resource_entries:
             section_name = entry["section"]
@@ -284,7 +286,7 @@ class SSMTNode_PostProcess_ResourceMerge(SSMTNode_PostProcess_Base):
             entry["file_path"] = file_path
             entry["_norm_path"] = os.path.normcase(os.path.realpath(file_path))
             if not os.path.isfile(file_path):
-                print(f"[ResourceMerge] 跳过 {section_name}: 文件不存在 {file_path}")
+                missing_resources.append(f"{section_name}: {filename}")
                 continue
 
             if self._is_plan_managed(file_path):
@@ -331,6 +333,21 @@ class SSMTNode_PostProcess_ResourceMerge(SSMTNode_PostProcess_Base):
                 pixel_primary_filename,
             )
 
+        if missing_resources:
+            # 缺引用文件时只跳过该 ini：不写回、不删重复文件，其它 ini 照常处理。
+            # 直接抛异常会中断整条导出（blueprint/model.py 会把异常包成 RuntimeError 再抛）。
+            print(
+                "[ResourceMerge] WARNING 贴图引用缺失，保留该 ini 并跳过其资源清理: "
+                + str(ini_file)
+                + " -> "
+                + "; ".join(missing_resources)
+            )
+            skipped_references = set()
+            for entry in resource_entries:
+                resolved = self._resolve_mod_local_path(mod_export_path, entry["filename"])
+                if resolved is not None:
+                    skipped_references.add(self._normalize_cleanup_path(resolved))
+            return skipped_references
         print(f"[ResourceMerge] 扫描完成: {len(file_hash_to_first_ref)} 个唯一资源, {len(files_to_delete)} 个重复文件待删除")
 
         modified = False

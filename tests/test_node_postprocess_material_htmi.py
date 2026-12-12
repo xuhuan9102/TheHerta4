@@ -2873,7 +2873,8 @@ class HTMIMaterialPostProcessTests(unittest.TestCase):
             self.assertEqual(Path(ini_path).read_text(encoding="utf-8"), result)
 
             callback_body = result.split(f"[{callback_name}]", 1)[1].split("\n[", 1)[0]
-            self.assertIn("ps-t0 = Resource_DiffuseMap_Body", callback_body)
+            self.assertIn(r"Resource\RabbitFx\Diffuse = ref Resource_DiffuseMap_Body", callback_body)
+            self.assertNotIn("ps-t0 = Resource_DiffuseMap_Body", callback_body)
             self.assertIn("run = CommandList\\EFMIv1\\OverrideTextures", callback_body)
             self.assertIn(
                 "drawindexedinstanced = 12,INSTANCE_COUNT,34,0,FIRST_INSTANCE",
