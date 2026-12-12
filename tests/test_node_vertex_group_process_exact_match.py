@@ -3,6 +3,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 
 def _install_module(name, **attrs):
@@ -56,6 +57,45 @@ class _FakeMatchNode:
 
     def get_mapping_dict(self):
         return dict(self._mapping)
+
+
+class _Groups(list):
+    def __init__(self, *names):
+        super().__init__()
+        for name in names:
+            self.new(name)
+
+    def new(self, name):
+        group = Mock(index=len(self))
+        group.name = name
+        self.append(group)
+        return group
+
+    def __contains__(self, name):
+        return any(group.name == name for group in self)
+
+
+class VertexGroupCleanupTests(unittest.TestCase):
+    def test_unmapped_mixed_names_are_removed_before_gap_filling(self):
+        node = node_vertex_group_process.SSMTNode_VertexGroupProcess()
+        groups = _Groups("0", "0000esfsf", "0mask", "12.001extra", "12.01")
+        obj = types.SimpleNamespace(vertex_groups=groups, data=types.SimpleNamespace(vertices=[]))
+
+        self.assertEqual(node._merge_vertex_groups_by_prefix(obj), 0)
+        self.assertEqual(node._remove_non_numeric_vertex_groups(obj), 4)
+        self.assertEqual([g.name for g in groups], ["0"])
+
+    def test_only_blender_duplicate_contributes_to_existing_numeric_weight(self):
+        node = node_vertex_group_process.SSMTNode_VertexGroupProcess()
+        groups = _Groups("12", "12.001", "12mask")
+        assignments = [types.SimpleNamespace(group=i, weight=w)
+                       for i, w in enumerate((.25, .125, .5))]
+        vertex = types.SimpleNamespace(index=0, groups=assignments)
+        obj = types.SimpleNamespace(vertex_groups=groups, data=types.SimpleNamespace(vertices=[vertex]))
+
+        self.assertEqual(node._merge_vertex_groups_by_prefix(obj), 1)
+        groups[0].add.assert_called_once_with([0], .375, 'REPLACE')
+        self.assertEqual([g.name for g in groups], ["12", "12mask"])
 
 
 class ExactMatchPriorityTests(unittest.TestCase):

@@ -688,12 +688,13 @@ class SSMTNode_VertexGroupProcess(SSMTNodeBase):
         return renamed_count
 
     def _merge_vertex_groups_by_prefix(self, obj):
+        # 映射先执行。只还原 Blender 的数字组重名后缀，避免把 12mask 等辅助组的权重写入骨骼 12。
         prefix_map = defaultdict(list)
         vg_by_name = {}
 
         for vg in obj.vertex_groups:
             vg_by_name[vg.name] = vg
-            match = re.match(r'^(\d+)', vg.name)
+            match = re.fullmatch(r'([0-9]+)(?:\.[0-9]{3})?', vg.name)
             if match:
                 prefix_map[match.group(1)].append(vg)
 
@@ -705,22 +706,15 @@ class SSMTNode_VertexGroupProcess(SSMTNodeBase):
         if not merge_needed:
             return 0
 
-        source_index_to_target = {}
-        target_vg_indices = set()
-        vg_index_to_name = {vg.index: vg.name for vg in obj.vertex_groups}
+        index_to_target = {}
         for prefix, source_groups in merge_needed.items():
             target_vg = vg_by_name.get(prefix)
             if not target_vg:
                 target_vg = obj.vertex_groups.new(name=prefix)
                 vg_by_name[prefix] = target_vg
-                vg_index_to_name[target_vg.index] = target_vg.name
-            target_vg_indices.add(target_vg.index)
+            # Include the original numeric group's weight when merging its copies.
             for src_vg in source_groups:
-                if src_vg != target_vg:
-                    source_index_to_target[src_vg.index] = prefix
-
-        if not source_index_to_target:
-            return 0
+                index_to_target[src_vg.index] = prefix
 
         target_vg_map = {prefix: vg_by_name[prefix] for prefix in merge_needed}
 
@@ -730,18 +724,10 @@ class SSMTNode_VertexGroupProcess(SSMTNodeBase):
             for g in vert.groups:
                 if g.weight <= 0:
                     continue
-                target_prefix = source_index_to_target.get(g.group)
-                if target_prefix:
+                target_prefix = index_to_target.get(g.group)
+                if target_prefix is not None:
                     existing = target_weights[target_prefix].get(vert.index, 0.0)
                     target_weights[target_prefix][vert.index] = existing + g.weight
-                elif g.group in target_vg_indices:
-                    vg_name = vg_index_to_name.get(g.group, "")
-                    match = re.match(r'^(\d+)', vg_name)
-                    if match:
-                        prefix = match.group(1)
-                        if prefix in target_vg_map:
-                            existing = target_weights[prefix].get(vert.index, 0.0)
-                            target_weights[prefix][vert.index] = existing + g.weight
 
         for prefix, w_dict in target_weights.items():
             target_vg = target_vg_map.get(prefix)
@@ -770,7 +756,7 @@ class SSMTNode_VertexGroupProcess(SSMTNodeBase):
         return len(merge_needed)
 
     def _remove_non_numeric_vertex_groups(self, obj):
-        groups_to_remove = [vg for vg in obj.vertex_groups if not vg.name.isdigit()]
+        groups_to_remove = [vg for vg in obj.vertex_groups if not re.fullmatch(r'[0-9]+', vg.name)]
         for vg in reversed(groups_to_remove):
             try:
                 obj.vertex_groups.remove(vg)
