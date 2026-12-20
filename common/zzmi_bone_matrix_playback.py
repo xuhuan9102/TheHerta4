@@ -104,13 +104,13 @@ def variable_name(value: str) -> str:
     return "$" + name
 
 
-def snapshot_settings(variable, key, play=None, frame=None):
+def snapshot_settings(variable, key, play=None, frame=None, *, use_pool=False):
     variable = variable_name(variable)
     if variable.casefold() in {variable_name(name).casefold() for name in (play, frame) if name is not None}:
         raise ValueError("定身变量需要与播放开关和播放变量使用不同的名称")
     if variable.casefold().startswith("$ssmt_bm_cb1_"):
         raise ValueError("定身变量名不能使用导出器内部前缀 $ssmt_bm_cb1_")
-    return CB1Snapshot(variable, hotkey_value(key))
+    return CB1Snapshot(variable, hotkey_value(key), use_pool=use_pool)
 
 
 def bone_order(slots, hierarchy):
@@ -316,9 +316,16 @@ def _configuration_text(
     return reconcile_bone_matrix_defaults(patched), struct.pack(f"<{len(table)}I", *table)
 
 
-def export_cb1_snapshot(ini_path: Path, cb1: CB1Snapshot):
-    """Add scoped CB1 capture without requiring an animation clip or skin assets."""
-    content = _BLOCK.sub(_restore_generated_draw, ini_path.read_text(encoding="utf-8-sig"))
+def export_cb1_snapshot(ini_path: Path, cb1: CB1Snapshot | None):
+    """Add or retire a snapshot-only export without touching a rig's playback."""
+    previous = ini_path.read_text(encoding="utf-8-sig")
+    if cb1 is None:
+        if f"{_BEGIN} CB1 snapshot resources" not in previous or f"{_BEGIN} resources" in previous:
+            return
+        restored = _BLOCK.sub(_restore_generated_draw, previous)
+        write_bytes_if_changed_atomic(str(ini_path), restored.encode("utf-8"))
+        return
+    content = _BLOCK.sub(_restore_generated_draw, previous)
     capacity = _native_slot_count(content, _palette_capacities(content))
     if capacity:
         prepare_native_blends(content, ini_path.parent, capacity, None)

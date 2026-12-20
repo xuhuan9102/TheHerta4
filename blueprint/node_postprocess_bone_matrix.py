@@ -539,11 +539,21 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
         description="为播放变量设置 Mod 加载时的初值",
         default=0,
     )
+    cb1_enabled: bpy.props.BoolProperty(
+        name="启用定身快照",
+        description="导出 CB1 定身开关、快捷键和逐绘制快照。关闭时仍保留动画、蒙皮与骨骼物理",
+        default=False,
+    )
     cb1_variable: bpy.props.StringProperty(
         name="定身开关变量", description="非零时捕获并固定目标绘制的 CB1", default=DEFAULT_CB1_VARIABLE,
     )
     cb1_key: bpy.props.StringProperty(
         name="定身快捷键", description="可填写 Ctrl+Alt+B 等组合键，留空时通过变量控制", default=DEFAULT_CB1_KEY,
+    )
+    cb1_use_pool: bpy.props.BoolProperty(
+        name="使用资源池精简定身 INI",
+        description="需要支持资源池的 ProjectBunny DX11。每笔绘制和骨架实例仍独立保存 8 次快照，旧版请关闭",
+        default=False,
     )
     physics_bodies: bpy.props.CollectionProperty(type=SSMT_BonePhysicsBody)
     physics_batch_settings: bpy.props.PointerProperty(type=SSMT_BonePhysicsBatchSettings, options={"HIDDEN"})
@@ -645,16 +655,21 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
                 playback.prop(rig, "play_key")
 
         snapshot = layout.box()
-        snapshot.label(text="定身（CB1 快照）")
-        snapshot.prop(self, "cb1_variable")
-        snapshot.prop(self, "cb1_key")
+        snapshot.prop(self, "cb1_enabled")
+        if self.cb1_enabled:
+            snapshot.prop(self, "cb1_variable")
+            snapshot.prop(self, "cb1_key")
+            snapshot.prop(self, "cb1_use_pool")
         draw_physics(self, layout, context)
 
     def _physics_reserved_variables(self):
         controls = self._layer_controls() if self.rigs else [
             (variable_name(self.play_variable), variable_name(self.frame_variable)),
         ]
-        return [variable_name(self.cb1_variable), *(name for control in controls for name in control[:2])]
+        reserved = [name for control in controls for name in control[:2]]
+        if self.cb1_enabled:
+            reserved.append(variable_name(self.cb1_variable))
+        return reserved
 
     def _rig_configuration(self, scene):
         configs = []
@@ -705,14 +720,14 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
         return result
 
     def _layer_controls(self):
-        names = {variable_name(self.cb1_variable).casefold()}
+        names = {variable_name(self.cb1_variable).casefold()} if self.cb1_enabled else set()
         controls = []
         for i, item in enumerate(self.rigs):
             play, frame = _rig_variables(item, i)
             if any(var.casefold().startswith("$ssmt_bm_") for var in (play, frame)):
                 raise ValueError("骨架的播放变量名不能使用导出器内部前缀 $ssmt_bm_")
             if play.casefold() == frame.casefold() or any(var.casefold() in names for var in (play, frame)):
-                raise ValueError("每副骨架的播放开关、播放变量和定身变量需要使用不同的名称")
+                raise ValueError("每副骨架的播放开关、播放变量和已启用的定身变量需要使用不同的名称")
             names.update((play.casefold(), frame.casefold()))
             controls.append((
                 play, frame,
@@ -725,35 +740,42 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
     def validate_export_configuration(self):
         if GlobalConfig.logic_name != LogicName.ZZMI:
             raise ValueError("骨骼矩阵控制需要 ZZMI 导出")
+        snapshot = None
+        if self.cb1_enabled:
+            single = not self.rigs and self.armature is not None
+            snapshot = snapshot_settings(
+                self.cb1_variable, self.cb1_key,
+                self.play_variable if single else None, self.frame_variable if single else None,
+                use_pool=self.cb1_use_pool,
+            )
         if _editing_rig(self) is None:
             if self.physics_bodies:
                 raise ValueError("骨骼物理需要先选择一套骨架")
-            snapshot_settings(self.cb1_variable, self.cb1_key)
-            return
+            return snapshot
         if self.frame_start > self.frame_end:
             raise ValueError("骨骼矩阵控制的结束帧必须大于或等于起始帧")
         if self.rigs:
-            snapshot_settings(self.cb1_variable, self.cb1_key)
             self._layer_controls()
-        else:
-            if variable_name(self.play_variable).casefold() == variable_name(self.frame_variable).casefold():
-                raise ValueError("播放开关和播放变量必须使用不同的变量名")
-            snapshot_settings(self.cb1_variable, self.cb1_key, self.play_variable, self.frame_variable)
+        elif variable_name(self.play_variable).casefold() == variable_name(self.frame_variable).casefold():
+            raise ValueError("播放开关和播放变量必须使用不同的变量名")
         self._rig_configuration(bpy.context.scene)
         if self.physics_bodies:
             physics_controls(self, self._physics_reserved_variables())
+        return snapshot
 
     def execute_postprocess(self, mod_export_path):
-        self.validate_export_configuration()
+        snapshot = self.validate_export_configuration()
         expected = Path(mod_export_path) / f"{GlobalConfig.get_generate_mod_name()}.ini"
         if not expected.is_file():
             found, error = SSMTNode_PostProcess_CommentCleanup._find_target_ini_file(mod_export_path)
             if not found:
+                if snapshot is None and _editing_rig(self) is None:
+                    return
                 raise ValueError(error)
             expected = Path(found)
         rigs = self._rig_configuration(bpy.context.scene)
         if not rigs:
-            export_cb1_snapshot(expected, snapshot_settings(self.cb1_variable, self.cb1_key))
+            export_cb1_snapshot(expected, snapshot)
             return
         physics_slots = {item.slot for item in self.physics_bodies if item.kind == "DYNAMIC"}
         clips = [
@@ -801,7 +823,7 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
                     scene.frame_set(previous[0], subframe=previous[1])
             export_clip(
                 expected, None, None, clip, rig_layers=layers,
-                cb1=snapshot_settings(self.cb1_variable, self.cb1_key),
+                cb1=snapshot,
                 physics=physics,
             )
             return
@@ -810,7 +832,7 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
         export_clip(
             expected, variable_name(self.play_variable), variable_name(self.frame_variable), clip,
             play_on_load=self.play_on_load, initial_frame=self.initial_frame,
-            cb1=snapshot_settings(self.cb1_variable, self.cb1_key, self.play_variable, self.frame_variable),
+            cb1=snapshot,
         )
 
 

@@ -381,16 +381,20 @@ def _restore_cb1():
 def _snapshot_draw(draw, bindings, snapshot, site, render_inputs):
     indent = draw[:len(draw) - len(draw.lstrip())]
     command = draw.strip()
-    lines = [f"; {_TAG} begin draw|{command}", "if @vb0 != 0"]
+    # A snapshot-only draw has no skinning work when unlocked. Gate even the
+    # instance lookup so eager INI evaluators need not inspect the bindings.
+    lines = [f"; {_TAG} begin draw|{command}", f"if {snapshot.control.variable} != 0",
+             "    local $ssmt_bm_snapshot_vb = @vb0", "    if $ssmt_bm_snapshot_vb != 0"]
     if bindings:
         for index, binding in enumerate(bindings):
             branch = "if" if index == 0 else "elif"
-            lines.append(f"    {branch} {_instance_guard(bindings, binding, render_inputs=render_inputs)}")
-            lines.extend(f"        {line}" for line in snapshot.draw(site, binding.index))
-        lines.append("    endif")
+            guard = _instance_guard(bindings, binding, "$ssmt_bm_snapshot_vb", render_inputs)
+            lines.append(f"        {branch} {guard}")
+            lines.extend(f"            {line}" for line in snapshot.draw(site, binding.index, lock_checked=True))
+        lines.append("        endif")
     else:
-        lines.extend(f"    {line}" for line in snapshot.draw(site, 0, match_vertex_buffer=True))
-    lines.extend(("endif", BONE_DRAW_READY, command, *_restore_cb1(), f"; {_TAG} end"))
+        lines.extend(f"        {line}" for line in snapshot.draw(site, 0, match_vertex_buffer=True, lock_checked=True))
+    lines.extend(("    endif", "endif", BONE_DRAW_READY, command, *_restore_cb1(), f"; {_TAG} end"))
     return [indent + line for line in lines]
 
 
@@ -402,29 +406,46 @@ def _render_draw(draw, bindings, play, references, texcoord, snapshot, site, lay
     if physics:
         skin_enabled = f"({skin_enabled} || {physics.play} != 0 || {physics.debug} != 0)"
     enabled = f"({skin_enabled} || {snapshot.control.variable} != 0)" if snapshot else skin_enabled
-    lines = [f"; {_TAG} begin draw|{command}", f"if {enabled} && @vb0 != 0"]
+    # All instance tests precede the first VB write. Read the live identity
+    # once per enabled draw, never across draws, passes or material callbacks.
+    multiple = len(bindings) > 1
+    source = f"$ssmt_bm_draw_vb_{site}" if multiple else "@vb0"
+    lines = [f"if {source} != 0" if multiple else f"if {enabled} && @vb0 != 0"]
     for index, binding in enumerate(bindings):
         resource = binding.resource
         branch = "if" if index == 0 else "elif"
-        lines.append(f"    {branch} {_instance_guard(bindings, binding, render_inputs=render_inputs)}")
+        lines.append(f"    {branch} {_instance_guard(bindings, binding, source, render_inputs)}")
         if snapshot:
             lines.extend(f"        {line}" for line in snapshot.draw(site, binding.index))
-        if layers:
-            lines.extend((f"        if {skin_enabled}", f"            run = {LAYER_UPDATE}", "        endif"))
         reference = references.get(binding.group)
+        pose = []
+        if layers:
+            # Reference calibration consumes LAYER_FULL before the pose. On
+            # other draws update and skin share the same enable condition.
+            if reference is binding:
+                lines.extend((f"        if {skin_enabled}", f"            run = {LAYER_UPDATE}", "        endif"))
+            else:
+                pose.append(f"run = {LAYER_UPDATE}")
         if reference is binding:
             capture = f"({play} != 0 || @{ORIGINAL_CB1} != 0)" if snapshot else f"{play} != 0"
             if layers:
                 capture = f"{LAYER_FULL} != 0 && ({capture})"
+            calibrate = ""
+            if binding.index in physics_indices:
+                # Calibration and physics consume the same CB1. Calibration
+                # only changes compute bindings, so one copy serves both.
+                lines.append(f"        local $ssmt_bm_calibrate = {capture}")
+                capture = f"$ssmt_bm_calibrate || {skin_enabled}"
+                calibrate = "$ssmt_bm_calibrate && "
             lines.extend((
                 f"        if {capture}",
                 f"            {resource}ObjectCB = copy vs-cb1",
-                f"            if {resource}ObjectCB->size >= 64",
+                f"            if {calibrate}{resource}ObjectCB->size >= 64",
                 f"                run = CustomShaderSSMTBoneMatrixCalibrate{binding.index}",
                 "            endif",
                 "        endif",
             ))
-        pose = [f"{_ORIGINAL_VB} = ref vb0"]
+        pose.append(f"{_ORIGINAL_VB} = ref vb0")
         if texcoord:
             pose.extend((
                 "if @vb1 != 0",
@@ -432,7 +453,7 @@ def _render_draw(draw, bindings, play, references, texcoord, snapshot, site, lay
                 f"    vb1 = ref {texcoord}",
                 "endif",
             ))
-        if binding.index in physics_indices or (reference and reference is not binding):
+        if reference is not binding and (binding.index in physics_indices or reference):
             pose.append(f"{resource}ObjectCB = copy vs-cb1")
         pose.extend((
             f"run = CommandListSSMTBoneMatrixSkin{binding.index}",
@@ -442,18 +463,23 @@ def _render_draw(draw, bindings, play, references, texcoord, snapshot, site, lay
             lines.extend((f"        if {skin_enabled}", *(f"            {line}" for line in pose), "        endif"))
         else:
             lines.extend(f"        {line}" for line in pose)
-    lines.extend(("    endif", "endif", BONE_DRAW_READY, command))
+    lines.extend(("    endif", "endif"))
+    if multiple:
+        lines = [f"if {enabled}", f"    local {source} = @vb0",
+                 *(f"    {line}" for line in lines), "endif"]
+    lines.insert(0, f"; {_TAG} begin draw|{command}")
+    lines.extend((BONE_DRAW_READY, command))
+    lines.append(f"if @{_ORIGINAL_VB} != 0")
     if preview:
-        lines.append(f"if {physics.debug} != 0 && @{_ORIGINAL_VB} != 0 && @o0 != 0 && vs-cb0->size >= 2096")
+        lines.extend((f"    if {physics.debug} != 0", "        if @o0 != 0 && vs-cb0->size >= 2096"))
         for index, binding in enumerate(preview):
             branch = "if" if index == 0 else "elif"
             lines.extend((
-                f"    {branch} {_instance_guard(bindings, binding, '@' + _ORIGINAL_VB, render_inputs)}",
-                f"        run = CommandListSSMTBonePhysicsPreview{binding.index}",
+                f"            {branch} {_instance_guard(bindings, binding, '@' + _ORIGINAL_VB, render_inputs)}",
+                f"                run = CommandListSSMTBonePhysicsPreview{binding.index}",
             ))
-        lines.extend(("    endif", "endif"))
+        lines.extend(("            endif", "        endif", "    endif"))
     lines.extend((
-        f"if @{_ORIGINAL_VB} != 0",
         f"    vb0 = ref {_ORIGINAL_VB}", f"    {_ORIGINAL_VB} = null",
         "endif",
     ))

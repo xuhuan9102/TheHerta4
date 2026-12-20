@@ -178,7 +178,9 @@ array = 15
         resource = f"ResourceSSMTBoneMatrixRender{slot - 1}"
         assert f"        {resource}SO = ref so0" in capture
         assert f"        {resource}MorphedPosition = copy {position}" in capture
-        assert f"{seen}{slot} > 0 && @vb0 === @{resource}SO" in render
+        assert render.count("local $ssmt_bm_draw_vb_0 = @vb0") == 1
+        assert f"{seen}{slot} > 0 && $ssmt_bm_draw_vb_0 === @{resource}SO" in render
+        assert f"$ssmt_bm_draw_vb_0 !== @{resource}SO" in render
         assert f"vb0 = ref {resource}Output" in render
         assert f"cs-t92 = ref ResourceZZPaletteConv_C0_s{slot}{lod}" in result
     assert "ResourceSSMTBoneMatrix" not in replay
@@ -383,7 +385,8 @@ def test_snapshot_only_export_uses_so_association_without_skin_assets(tmp_path):
     playback.export_cb1_snapshot(ini, settings)
     result = ini.read_text(encoding="utf-8")
     assert "ResourceSSMTBoneMatrixRender0SO = ref so0" in result
-    assert "@vb0 === @ResourceSSMTBoneMatrixRender0SO" in result
+    assert result.index("if $pose_freeze != 0") < result.index("local $ssmt_bm_snapshot_vb = @vb0")
+    assert "$ssmt_bm_snapshot_vb === @ResourceSSMTBoneMatrixRender0SO" in result
     assert "global $pose_freeze = 0" in result
     assert "vs-cb1 = ref ResourceSSMTBoneMatrixOriginalCB1" in result
     assert "CommandListSSMTBoneMatrixSkin" not in result and "SSMTBoneMatrixFrames.buf" not in result
