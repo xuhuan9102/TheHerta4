@@ -317,8 +317,8 @@ class ZZMIPaletteConvOrderTests(unittest.TestCase):
         _exporter, texts = self._section_texts()
         problems, stats, _evidence = audit_palette_conv_order("\n".join(texts.values()))
         self.assertEqual(problems, [])
-        self.assertEqual(stats["sections"], 9)
-        # 三个 deform 段（Position 通道）带换算；Texcoord/Blend 段没有 deform 块
+        self.assertEqual(stats["sections"], 12)
+        # 每部件有 NativePalette、Position、Texcoord、Blend；只有 Position 带换算。
         self.assertEqual(stats["conv_sections"], 3)
         self.assertEqual(stats["runs_in_if"], 0)
         # 宿主段每槽 1 条、两个兄弟段每槽 2 条（自己 + 宿主）
@@ -676,7 +676,7 @@ class ZZMIPaletteConvSoOwnerSpaceTests(base._ZZMIGroup3RedirectFixture, unittest
         problems, stats, _evidence = audit_palette_conv_order(vb_text)
         self.assertEqual(problems, [])
         self.assertEqual(stats["runs_in_if"], 0)
-        self.assertEqual(stats["sections"], 9)
+        self.assertEqual(stats["sections"], 12)
         self.assertEqual(stats["conv_sections"], 3)
 
     def test_real_parts_replay_in_the_visible_hosts_space(self):

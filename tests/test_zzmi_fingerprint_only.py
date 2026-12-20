@@ -474,23 +474,32 @@ class _Fixture(unittest.TestCase):
 def _key_guard_blocks(text, group):
     """把 VB 段里每个 ``if $zz_ms_pose_key_<g> > 0`` 守卫切成 ``(if_body, else_body)``。
 
-    守卫级 ``else`` / ``endif`` 都写在第 0 列（池/槽内的 else/endif 有缩进），因此按
-    **整行精确匹配**取出的就是键守卫自己的两条边界行。
+    按控制流深度找到键守卫自己的 ``else`` / ``endif``，兼容外层原生蒙皮门控。
     """
     lines = text.splitlines()
     guard = f"if $zz_ms_pose_key_{group} > 0"
     blocks = []
     for index, line in enumerate(lines):
-        if line != guard:
+        if line.strip() != guard:
             continue
-        else_index = lines.index("else", index)
-        endif_index = lines.index("endif", else_index)
-        blocks.append(
-            (
-                "\n".join(lines[index + 1 : else_index]),
-                "\n".join(lines[else_index + 1 : endif_index]),
-            )
-        )
+        depth = 0
+        else_index = None
+        for j in range(index + 1, len(lines)):
+            command = lines[j].strip()
+            if command.startswith("if "):
+                depth += 1
+            elif command == "endif":
+                if depth == 0:
+                    if else_index is None:
+                        raise AssertionError(f"键守卫缺少失败分支：{guard}")
+                    blocks.append(("\n".join(lines[index + 1 : else_index]),
+                                   "\n".join(lines[else_index + 1 : j])))
+                    break
+                depth -= 1
+            elif command == "else" and depth == 0:
+                else_index = j
+        else:
+            raise AssertionError(f"键守卫未闭合：{guard}")
     return blocks
 
 

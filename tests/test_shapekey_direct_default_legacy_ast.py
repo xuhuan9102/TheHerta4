@@ -14,6 +14,7 @@
 
 import ast
 import re
+import subprocess
 import types
 import unittest
 from pathlib import Path
@@ -47,8 +48,16 @@ def _is_production_python_file(path):
 
 
 def _iter_repo_python_files():
-    for path in sorted(REPO_ROOT.rglob("*.py")):
-        if _is_production_python_file(path):
+    # Include new source files while respecting the repository's ignore rules.
+    # Archived worktrees and local task snapshots must not enter the AST scan.
+    paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py"],
+        cwd=REPO_ROOT,
+        encoding="utf-8",
+    )
+    for relative in sorted(filter(None, paths.split("\0"))):
+        path = REPO_ROOT / relative
+        if path.is_file() and _is_production_python_file(path):
             yield path
 
 
@@ -304,13 +313,13 @@ class ClassicShapeKeyEmitterLegacyTests(unittest.TestCase):
                 callers[relative.as_posix()] = len(calls)
 
         expected_callers = {
+            "ui/universal/apmi.py",
             "ui/universal/unity.py",
             "ui/universal/gimi.py",
             "ui/universal/srmi.py",
             "ui/universal/identityv.py",
             "ui/universal/yysls.py",
             "ui/universal/snowbreak.py",
-            "ui/universal/zzmidx12.py",
             "ui/universal/zzmi.py",
         }
         self.assertTrue(
