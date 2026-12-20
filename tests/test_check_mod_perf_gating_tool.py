@@ -25,11 +25,13 @@ REAL_INI = Path(
 )
 
 
-def _run_tool(ini_path):
+def _run_tool(ini_path, *, html_path=None):
     env = dict(os.environ)
     # 子进程 stdout 默认跟随系统区域编码（本机 cp936），断言里要用中文标记，
     # 统一强制 UTF-8 才能稳定解码。
     env["PYTHONIOENCODING"] = "utf-8"
+    if html_path is not None:
+        env["SSMT_UI_BUILDER_HTML"] = str(html_path)
     result = subprocess.run(
         [sys.executable, str(TOOL), str(ini_path)],
         capture_output=True,
@@ -50,7 +52,7 @@ class CheckModPerfGatingToolTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            code, output = _run_tool(ini_path)
+            code, output = _run_tool(ini_path, html_path=Path(temp_dir) / "missing.html")
 
             self.assertEqual(code, 1, f"缺失门控时必须非零退出:\n{output}")
             match = re.search(r"门控同步项 (\d+)/(\d+)", output)
@@ -58,6 +60,7 @@ class CheckModPerfGatingToolTests(unittest.TestCase):
             passed, total = (int(value) for value in match.groups())
             self.assertLess(passed, total)
             self.assertIn("未通过项", output)
+            self.assertIn("跳过外部构造器检查", output)
 
     def test_tool_also_checks_generator_side(self):
         """审计必须双向：产物侧 + 生成器侧（"生成器改了模组必须同步"的另一半）。

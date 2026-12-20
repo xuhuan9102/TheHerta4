@@ -57,9 +57,6 @@ else:
     text = ""
     lines = []
 
-text = open(INI, encoding="utf-8-sig").read()
-lines = text.splitlines()
-
 if INI:
     print(f"模组配置表: {INI}")
     print(f"  最后写入: {os.path.getmtime(INI):.0f}  ({len(lines)} 行)")
@@ -69,7 +66,10 @@ for name in ("node_postprocess_draginteraction.py", "direct_export_shapekey_outp
              "anim_driver_random.py", "anim_driver_collector.py", "node_postprocess_material.py"):
     path = os.path.join(GEN, name)
     print(f"  生成器 {name}: {os.path.getmtime(path):.0f}")
-print(f"  UI 构造器: {os.path.getmtime(HTML):.0f}")
+if os.path.isfile(HTML):
+    print(f"  UI 构造器: {os.path.getmtime(HTML):.0f}")
+else:
+    print(f"  UI 构造器: 未找到 {HTML}（跳过外部构造器检查）")
 
 checks = []
 
@@ -361,6 +361,9 @@ check("E4 沿标志在计数回绕 endif 之后（否则点击失效）", _edge_
 
 # 产物侧通过只说明模组是对的；这里再确认**生成器代码本身**仍带着这些优化，
 # 否则下次重新导出会把优化丢掉，而产物看起来还是好的。
+if not INI:
+    checks.clear()
+
 _GEN_FILES = {
     "material": os.path.join(GEN, "node_postprocess_material.py"),
     "shapekey_mixin": os.path.join(GEN, "direct_export_shapekey_output_mixin.py"),
