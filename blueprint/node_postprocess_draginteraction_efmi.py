@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """EFMI 拖拽交互独立分支（Arknights: Endfield / EFMI v1 运行时）。
 
-与 zzmi 分支（node_postprocess_draginteraction.py）完全独立的实现：
-本模块不 import zzmi 分支的任何符号，不共用着色器/常量/烘焙逻辑/段生成。
+与 zzmi 分支（node_postprocess_draginteraction.py）独立的运行时实现：
+共用区域物理参数的存储格式，各自实现着色器、权重烘焙与段生成。
 机制级继承的 3Dmigoto 卫生纪律（读必设、资源存还、幂等剥离重发、命名空间
 机制）由本模块独立实现。
 
@@ -59,6 +59,7 @@ import re
 import shutil
 import time
 from collections import OrderedDict
+from .drag_zone_physics import zone_physics_rows
 
 try:
     import numpy as np
@@ -1449,7 +1450,7 @@ class DragInteractionEFMIExporter:
         return max(1, int(self._probe_pass_threshold()))
 
     def _map_phys_profile(self):
-        """全局物理档案 + 全局倍率 → EFMI 弹簧参数（align-t3：ZZMI 预设值直传）。
+        """旧版物理档案回退值 + 全局倍率 → EFMI 弹簧参数。
 
         - 弹簧/阻尼：节点属性**直传**（ZZMI PHYS_PARAMS 70 槽语义：
           grab_damping 0.86 / grab_spring 0.176 / release_damping 0.96 /
@@ -1457,7 +1458,7 @@ class DragInteractionEFMIExporter:
           (filtered−x)·spring·step`——不再 ω=√k→Hz 映射，D-1 随目标②换模型）；
         - 目标跟随/释放踢：phys_release_kick=0.12（显示名「目标跟随」，ZZMI
           键名历史错位 L746-749）/ phys_target_follow=1.10（显示名「释放冲击」）；
-        - 倍率：mult_damping（替换语义回退倍率，t42 P-2）/ mult_strength /
+        - 倍率：mult_damping / mult_strength /
           mult_spring / mult_radius 四项分离快照（Present 独立发射 160/161/163）。
         - 返回 (grab_spring, grab_damping, release_spring, release_damping,
                 mult_damping, mult_strength, mult_spring, mult_radius,
@@ -2995,15 +2996,17 @@ class DragInteractionEFMIExporter:
         # 命中范围由烘焙 zones/weights（空物体全矩阵椭球）决定，与此缓冲无关。
         # max_offset 同时用于本执行器全局 max_offset 映射（_map_max_offset）。）
         zone_params = np.zeros((EFMI_MAX_ZONES * 2, 4), dtype=np.float32)
+        zone_physics = np.zeros_like(zone_params)
+        if not zone_configs:
+            zone_params[1] = (0.0, 1.0, 0.0, 1.0)
+            zone_physics[:2] = zone_physics_rows(self.node)
         # t29 稳定 id：zone_configs 与 _collect_enabled_zone_entries 同序同源（均按
         # 稳定 zone id 升序）——取 ssmt_drag_zone 用枚举 item 而非 self.zone_objects[z]
         # 列表位（物理重排后列表位 ≠ 稳定 id 序，错位会错配每区物理参数）。
         # t39-P2：写索引改用**稳定 _zone_id**（稀疏落槽，非密集 z）——显式稀疏
         # id（如 0/2 缺 1）时与 deform ZoneParams[zone*2] / simulate 读对齐。
         _zone_entries = self._collect_enabled_zone_entries()
-        for ((center, lin3, strength, falloff_k, grabbable), (_zone_id, _item)) in zip(
-                zone_configs, _zone_entries):
-            del center, lin3, strength, falloff_k
+        for _zone_id, _item in _zone_entries:
             s = None
             try:
                 s = getattr(getattr(_item, "zone_object", None), "ssmt_drag_zone", None)
@@ -3021,10 +3024,13 @@ class DragInteractionEFMIExporter:
                 drag_falloff = _safe_float(getattr(s, "falloff", 0.0))
                 drag_damping = _safe_float(getattr(s, "damping", 0.0))
             sid = min(int(_zone_id), EFMI_MAX_ZONES - 1)
+            grabbable = bool(getattr(s, "grabbable", True))
+            zone_physics[sid * 2:sid * 2 + 2] = zone_physics_rows(self.node, s)
             # ZZMI 布局：radius/strength/max_offset/falloff + damping/grabbable/0/1
             zone_params[sid * 2 + 0] = (drag_radius, drag_strength, drag_max_offset, drag_falloff)
             zone_params[sid * 2 + 1] = (drag_damping, 1.0 if grabbable else 0.0, 0.0, 1.0)
         zone_params.tofile(os.path.join(res_dir, f"ZoneParams_{self._resolve_namespace()}.buf"))
+        zone_physics.tofile(os.path.join(res_dir, f"ZonePhysics_{self._resolve_namespace()}.buf"))
 
         # PathVectors（t32 问题 2：合并骨骼站位符——zzmi 同款 ABI 占位，独立实现）：
         # 每区 4 float4 路径向量全零模板（w=0 无效；EFMI path 运行时永不进入，
@@ -3378,6 +3384,10 @@ class DragInteractionEFMIExporter:
                 "type = Buffer", "format = R32G32B32A32_FLOAT",
                 f"filename = {res}/ZoneParams_{self._resolve_namespace()}.buf",
             ],
+            f"[ResourceEFMIDragZonePhysics_{ns}]": [
+                "type = Buffer", "format = R32G32B32A32_FLOAT",
+                f"filename = {res}/ZonePhysics_{ns}.buf",
+            ],
             # align-t3：每区烘焙表面法线（gizmo 帧 X 轴）+ valid 旗标——
             # simulate depth_pull 的冻结法线源（ZZMI 抓取冻结命中法线的
             # EFMI 静态等价；探针无法线通道 → 按区烘焙于绑定姿态空间）
@@ -3697,6 +3707,7 @@ class DragInteractionEFMIExporter:
             # t51：锚点投影 RT（行 zone*8+0 = 区中心投影 clip）——capture 时
             # grab center 的参考屏幕 uv 来源（详见 efmi_simulate.hlsl capture 处）
             f"cs-t4 = ResourceEFMIDragAnchorProject_{ns}",
+            f"cs-t5 = ResourceEFMIDragZonePhysics_{ns}",
             f"cs-u0 = ResourceEFMIDragState_{ns}",
             # t120 = IniParams 由 3Dmigoto 自动绑定（契约；不写行）
             # t21/ZZMI parity（fix ③）：屏幕尺寸 → delta 按 min 维对称归一
@@ -3706,7 +3717,7 @@ class DragInteractionEFMIExporter:
             # 256 区并行积分：dispatch = 8 实例 × 256 区 / 64 线程
             f"dispatch = {_fmt(EFMI_MAX_INSTANCES * EFMI_MAX_ZONES // 64)}, 1, 1",
             "post cs-t0 = null", "post cs-t1 = null", "post cs-t2 = null",
-            "post cs-t3 = null", "post cs-t4 = null", "post cs-u0 = null",
+            "post cs-t3 = null", "post cs-t4 = null", "post cs-t5 = null", "post cs-u0 = null",
         ]
 
     def _emit_shapekey_drive_sections(self, sections, ns, mod_export_path=None):

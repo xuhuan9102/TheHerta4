@@ -2578,6 +2578,49 @@ class DragNodeEmitTests(unittest.TestCase):
             params = np.fromfile(path, dtype=np.float32).reshape(-1, 2, 4)
             np.testing.assert_array_equal(params[:, 1, 2], [-1, 0, 0, 0, 0])
 
+    def test_zone_physics_buffer_uses_stable_id_and_local_values(self):
+        items = [self._zone_item(7), self._zone_item(2), self._zone_item(5, enabled=False)]
+        first, second = (item.zone_object.ssmt_drag_zone for item in items[:2])
+        first.grab_damping, first.grab_spring = 0.5, 0.2
+        first.release_damping, first.release_spring = 0.7, 0.3
+        first.target_follow, first.release_kick = 0.4, 1.4
+        second.grab_spring = 0.8
+        node = _make_node(self.mod, zone_objects=items, zone_physics_migrated=True,
+                          mult_spring=0.5, mult_damping=0.6)
+        with tempfile.TemporaryDirectory() as directory:
+            node._write_zone_resources(directory, "testns")
+            path = Path(directory) / "res" / "drag_interaction" / "ZonePhysics_testns.buf"
+            physics = np.fromfile(path, dtype=np.float32).reshape(-1, 2, 4)
+        np.testing.assert_allclose(physics[7], [[0.5, 0.2, 0.7, 0.3], [0.4, 1.4, 0, 1]])
+        np.testing.assert_allclose(physics[2, 0], [0.86, 0.8, 0.96, 0.055])
+        np.testing.assert_array_equal(physics[5], 0)
+
+        sections = _base_sections()
+        node._emit_sections(sections, node._locate_components(sections, ["abc123"]), "testns")
+        self.assertIn("[ResourceDragZonePhysics_testns]", sections)
+        for lines in sections.values():
+            if any("rzm_jiggle_screen_state.hlsl" in line or "rzm_jiggle_interaction.hlsl" in line for line in lines):
+                self.assertIn("cs-t77 = ResourceDragZonePhysics_testns", lines)
+
+    def test_old_zone_damping_and_global_physics_are_migrated(self):
+        item = self._zone_item(3, enabled=False)
+        settings = item.zone_object.ssmt_drag_zone
+        settings.damping = 0.8
+        settings.grab_spring = 0.25
+        settings.is_property_set = lambda field: field in vars(settings)
+        node = _make_node(self.mod, zone_objects=[item], zone_physics_migrated=False,
+                          phys_grab_damping=0.5, phys_release_damping=0.6,
+                          phys_release_spring=0.4, phys_release_kick=0.3,
+                          phys_target_follow=1.8, mult_damping=0.4)
+        node._migrate_zone_physics()
+        self.assertTrue(node.zone_physics_migrated)
+        np.testing.assert_allclose(
+            self.mod.zone_physics_values(node, settings), [1.0, 0.25, 1.2, 0.4, 0.3, 1.8])
+        node.mult_damping = 0.9
+        node._migrate_zone_physics()
+        self.assertAlmostEqual(settings.release_damping, 1.2)
+        self.assertEqual(settings.grab_spring, 0.25)
+
     def test_sparse_zone_shaders_have_no_legacy_twelve_zone_clamp(self):
         shader_dir = REPO_ROOT / "Toolset" / "drag_interaction"
         detect = (shader_dir / "rzm_object_detect.hlsl").read_text(encoding="utf-8")
@@ -5294,8 +5337,8 @@ class DragCollisionTests(unittest.TestCase):
         # 寄存器与 ini 发射的 cs-t76/t79（点云 + L0）与三角网格 cs-t83/t84/t87 一致
         for reg in ("t76", "t79", "t83", "t84", "t87"):
             self.assertIn(f"register({reg})", shader)
-        # 已删除的绑定不得回归：t77/t78 = 旧粗/细网格，t80 = 旧 SDF
-        for reg in ("t77", "t78", "t80"):
+        # t77 目前用于区域物理参数，旧细网格和 SDF 绑定仍不得回归。
+        for reg in ("t78", "t80"):
             self.assertNotIn(f"register({reg})", shader)
         # 参数宏槽位与 ini 发射的 x101/x104/x108/x109 一致
         self.assertIn("#define COLLISION_PARAMS    IniParams[101]", shader)

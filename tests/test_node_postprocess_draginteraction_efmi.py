@@ -35,7 +35,8 @@ EFMI_DRAG_PROBE_END = "; --- EFMI DRAG PROBE END ---"
 
 
 def _load_efmi_module():
-    """直接按文件加载 EFMI 分支模块（无相对导入、无 bpy 依赖）。"""
+    """直接按文件加载 EFMI 分支模块（无 bpy 依赖）。"""
+    _install_root_packages()
     path = REPO_ROOT / "blueprint" / "node_postprocess_draginteraction_efmi.py"
     spec = importlib.util.spec_from_file_location(EFMI_MODULE_NAME, path)
     mod = importlib.util.module_from_spec(spec)
@@ -2724,10 +2725,10 @@ class TestEFMIPerInstanceState(unittest.TestCase):
             "float maxOffset  = zoneMaxOffset > 0.0 ? zoneMaxOffset : IniParams[153].z * multRadius;",
             shader,
         )
-        # t42 P-2：damping override 替换全局 mult_damping（[160].x，0→1.0）
+        # 区域档案优先；全局阻尼倍率应用于每个区域，旧缓冲允许回退。
         self.assertIn("float globalDampingMult = IniParams[160].x > 0.0 ? IniParams[160].x : 1.0;", shader)
         self.assertIn(
-            "float dampingMult = zoneDampingMult > 0.0 ? zoneDampingMult : globalDampingMult;",
+            "float dampingMult = (!hasZonePhysics && zoneDampingMult > 0.0) ? zoneDampingMult : globalDampingMult;",
             shader,
         )
         # align-t3：ZZMI 半隐式物理内核（逐项锚定）
@@ -2738,15 +2739,16 @@ class TestEFMIPerInstanceState(unittest.TestCase):
         self.assertIn("velocity *= pow(saturate(damping), step);", shader)
         self.assertIn("float3 next = ClampLength(x + (velocity + (filtered - x) * (spring * step)) * step,",
                       shader)
-        # 目标平滑滤波 follow=0.12（ZZMI L367-379；162.z 槽位）
-        self.assertIn("float follow = saturate(SafePositive(IniParams[162].z, 0.12));", shader)
+        # 目标平滑滤波读取各区档案（档案缺失时回退 162.z）。
+        self.assertIn("polish = ZonePhysics[z * 2u + 1u].xy;", shader)
+        self.assertIn("float follow = saturate(polish.x);", shader)
         self.assertIn("float targetFollowStep = 1.0 - pow(saturate(1.0 - targetFollow), step);", shader)
         # depth_pull 比例×冻结法线（ZZMI L359-364；163.z 槽位，GizmoNormals t3）
         self.assertIn("Buffer<float4> GizmoNormals : register(t3);", shader)
         self.assertIn("float depthPullMult = SafePositive(IniParams[163].z, 0.5);", shader)
         self.assertIn("grabNormalUnit * (dragDistance2D * depthPullMult * buttonSign)", shader)
-        # 释放踢槽位化（162.x，ZZMI POLISH_PARAMS.y 1.10）
-        self.assertIn("velocity *= SafePositive(IniParams[162].x, 1.10);", shader)
+        # 释放冲击读取当前区域的参数。
+        self.assertIn("velocity *= polish.y;", shader)
         # 释放动态阻尼（165.x/.y，ZZMI RELEASE_BOOST 97）
         self.assertIn("SafePositive(IniParams[165].x, 1.05)", shader)
         self.assertIn("SafePositive(IniParams[165].y, 0.92)", shader)
@@ -2807,11 +2809,7 @@ class TestEFMIPerInstanceState(unittest.TestCase):
         self.assertIn("float3 next = ClampLength(", shader)
 
     def test_simulate_zone_override_damping(self):
-        """t42 P-2 + align-t3：simulate 逐区 damping **替换**覆盖——ZoneParams
-        [z*2+1].x >0 替换全局 mult_damping（IniParams[160].x），0 回退全局倍率；
-        base 阻尼 [154].x/.z 独立（ZZMI screen_state L332-333 同款，无双重乘）；
-        align-t3 起阻尼为半隐式 pow 底数（saturate(base × mult)，ZZMI L368/
-        L406/L410 同款——抓取档 ×dampingMult、释放档 ×releaseDampingMult）。"""
+        """抓取和释放阻尼从各区物理档案读取，分别应用全局倍率。"""
         node = _make_efmi_node()
         td = _make_efmi_mod_dir()
         exporter = self.mod.DragInteractionEFMIExporter(node)
@@ -2820,20 +2818,14 @@ class TestEFMIPerInstanceState(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("float zoneDampingMult = ZoneParams[z * 2 + 1].x;", shader)
-        # 替换语义：override>0 用 override 值，否则全局 mult_damping（0/未发射→1.0）
         self.assertIn("float globalDampingMult = IniParams[160].x > 0.0 ? IniParams[160].x : 1.0;", shader)
-        self.assertIn(
-            "float dampingMult = zoneDampingMult > 0.0 ? zoneDampingMult : globalDampingMult;",
-            shader,
-        )
-        self.assertIn(
-            "? saturate(SafePositive(IniParams[154].x, 0.86) * dampingMult)",
-            shader,
-        )
-        self.assertIn(
-            ": saturate(SafePositive(IniParams[154].z, 0.96) * releaseDampingMult);",
-            shader,
-        )
+        self.assertIn("physics = ZonePhysics[z * 2u];", shader)
+        self.assertIn("? saturate(physics.x * dampingMult)", shader)
+        self.assertIn(": saturate(physics.z * releaseDampingMult);", shader)
+        self.assertIn("? physics.y * multSpring", shader)
+        self.assertIn(": physics.w * multSpring;", shader)
+        ini = _read_ini_sections(td / "main.ini")
+        self.assertIn("cs-t5 = ResourceEFMIDragZonePhysics_A", ini["[CustomShaderEFMIDragSimulate_A]"])
 
     def test_deform_zone_override_falloff(self):
         """t34-P1 ④：deform 逐区 falloffPower 覆盖——ZoneParams[zone*2].w >0 生效，
@@ -2849,11 +2841,8 @@ class TestEFMIPerInstanceState(unittest.TestCase):
         self.assertIn("float falloffPower = zoneFalloff > 0.0", shader)
         self.assertIn("? zoneFalloff : max(IniParams[156].x, 0.0001);", shader)
 
-    def test_t42_mult_strength_and_damping_replace_semantics(self):
-        """t42 P-1/P-2 防回退：① mult_strength（非默认 0.5）发射 [161].x 且
-        shader 乘入最终 strength（`(zone 覆盖或 1.0) × mult`）；② damping override
-        是**替换**全局 mult_damping（[160].x）而非叠加——mult_damping=0.5 +
-        override=2.0 时最终阻尼 = base×2.0（替换）而非 base×0.5×2.0（旧双重乘）。"""
+    def test_global_strength_and_damping_multipliers(self):
+        """每区强度和阻尼都由节点倍率调整。"""
         node = _make_efmi_node(mult_strength=0.5, mult_damping=0.5)
         td = _make_efmi_mod_dir()
         exporter = self.mod.DragInteractionEFMIExporter(node)
@@ -2872,14 +2861,13 @@ class TestEFMIPerInstanceState(unittest.TestCase):
         self.assertIn(
             "float strength = (zoneStrength > 0.0 ? zoneStrength : baseStrength) * multStrength;", shader
         )
-        # shader 侧：damping override 替换全局倍率（P-2 替换路径，非倍率叠加）
+        # 新区域物理档案有效时，区域旧版阻尼覆盖不会跳过全局倍率。
         self.assertIn("float globalDampingMult = IniParams[160].x > 0.0 ? IniParams[160].x : 1.0;", shader)
         self.assertIn(
-            "float dampingMult = zoneDampingMult > 0.0 ? zoneDampingMult : globalDampingMult;",
+            "float dampingMult = (!hasZonePhysics && zoneDampingMult > 0.0) ? zoneDampingMult : globalDampingMult;",
             shader,
         )
-        # 旧语义防回退：不得把 override 乘在已含全局倍率的值上（双重乘）
-        self.assertNotIn("dampingMult = zoneDampingMult > 0.0 ? zoneDampingMult : 1.0;", shader)
+        self.assertIn("hasZonePhysics ? steadyDampingMult * boost : boost", shader)
 
     def test_t37_p3_mode_gates_in_shaders(self):
         """t37-P3 三态模式 shader 消费门：mode 1（仅命中不拖拽）→ simulate
@@ -5201,6 +5189,9 @@ class TestEFMIStableZoneId(unittest.TestCase):
         align-t3 夹具修正：空物体放到夹具网格邻近（全无效早退语义要求交集）。"""
         a = self._empty(-0.07, -0.12, 1.095, radius=0.06)
         c = self._empty(0.07, -0.12, 1.095, radius=0.06)
+        a.ssmt_drag_zone.grab_spring = 0.4
+        c.ssmt_drag_zone.grab_damping = 0.7
+        c.ssmt_drag_zone.release_spring = 0.22
         node = self._node_with([a, c], pre_ids=[0, 2])  # 非密排：id 0 与 2（1 缺）
         exporter = self.mod.DragInteractionEFMIExporter(node)
         td = _make_efmi_mod_dir()
@@ -5216,6 +5207,10 @@ class TestEFMIStableZoneId(unittest.TestCase):
         self.assertAlmostEqual(float(zp[0][0]), 0.06, places=6)         # id0 radius
         self.assertAlmostEqual(float(zp[4][0]), 0.06, places=6)         # id2 radius@槽4
         self.assertEqual(float(zp[2][0]), 0.0)                          # 缺口槽 1 空
+        physics = np.fromfile(res / "ZonePhysics_A.buf", dtype=np.float32).reshape(-1, 2, 4)
+        np.testing.assert_allclose(physics[0, 0], [0.86, 0.4, 0.96, 0.055])
+        np.testing.assert_allclose(physics[2, 0], [0.7, 0.176, 0.96, 0.22])
+        np.testing.assert_array_equal(physics[1], 0)
         # anchors：id2 的 8 锚（中心+恒等 3 轴 + 中心+gizmo 3 轴）写到行
         # [2*8..2*8+7]，中心行=0.07
         ap = np.fromfile(res / "anchors_position.buf", dtype=np.float32).reshape(-1, 4)

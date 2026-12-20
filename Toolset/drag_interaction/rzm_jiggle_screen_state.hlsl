@@ -9,6 +9,9 @@ RWBuffer<float4> InteractionState : register(u0);
 RWBuffer<float> PathProgressState : register(u1);
 StructuredBuffer<float4> PinnedDetectInfo   : register(t67);
 Buffer<float4> ZoneParams         : register(t75);
+// Per-zone (grab damping, grab spring, release damping, release spring),
+// followed by (target follow, release kick, reserved, valid).
+Buffer<float4> ZonePhysics        : register(t77);
 Texture1D<float4> IniParams       : register(t120);
 
 #define CAPTURED_CURSOR    IniParams[67]
@@ -27,8 +30,6 @@ Texture1D<float4> IniParams       : register(t120);
 // 1.0 = grabbable (default), 0.0 = poke/pull only -- denies the LMB+RMB
 // grab/drag combo outright for that zone; poke is untouched by this.
 // ZoneParams row1.z: -1.0 = linkage only, 1.0 = rigid Path Slide, 0.0 = normal Jiggle.
-// 0 = inherit the global damping multiplier (JIGGLE_MULT_EXTRA.x), else
-// overrides it for both grab and release physics while this zone is active.
 // .x = release damping multiplier immediately after a big/hard release
 //      (fallback 1.05, i.e. more flexible than steady-state — how much
 //      more scales with how far it was stretched at the moment of release).
@@ -252,7 +253,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         capture = float4(PinnedDetectInfo[SLOT_NORMAL].xyz, 1.0);
         right = PinnedDetectInfo[SLOT_RIGHT];
         down = PinnedDetectInfo[SLOT_DOWN];
-        zoneState.x = debouncedZone;
+        zoneState.x = rawZoneThisFrame;
         screenAnchor = PinnedDetectInfo[10u];
         gizmoXY = PinnedDetectInfo[11u];
         gizmoZ = PinnedDetectInfo[12u];
@@ -338,10 +339,24 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     delta *= float2(SafeNonZero(JIGGLE_MULT_EXTRA.y, 1.0), SafeNonZero(POLISH_PARAMS.z, 1.0));
 
     uint activeZone = ClampZoneID(zoneState.x);
-    // Substitutes for the global damping multiplier (JIGGLE_MULT_EXTRA.x)
-    // everywhere it's read below, when this zone has a nonzero override.
+    float4 physics = float4(SafePositive(PHYS_PARAMS.x, 0.86),
+                            SafePositive(PHYS_PARAMS.y, 0.176),
+                            SafePositive(PHYS_PARAMS.z, 0.96),
+                            SafePositive(PHYS_PARAMS.w, 0.055));
+    float2 polish = float2(SafePositive(POLISH_PARAMS.w, 0.12), SafePositive(POLISH_PARAMS.y, 1.10));
+    uint physicsCount;
+    ZonePhysics.GetDimensions(physicsCount);
+    bool hasZonePhysics = activeZone * 2u + 1u < physicsCount
+        && ZonePhysics[activeZone * 2u + 1u].w > 0.5;
+    if (hasZonePhysics)
+    {
+        physics = ZonePhysics[activeZone * 2u];
+        polish = ZonePhysics[activeZone * 2u + 1u].xy;
+    }
+    // The old override is only used for buffers exported before ZonePhysics.
     float zoneDampingOverride = ZoneDampingOverride(activeZone);
-    float globalDampingMult = zoneDampingOverride > 0.0 ? zoneDampingOverride : JIGGLE_MULT_EXTRA.x;
+    float globalDampingMult = (!hasZonePhysics && zoneDampingOverride > 0.0)
+        ? zoneDampingOverride : SafePositive(JIGGLE_MULT_EXTRA.x, 1.0);
     float baseStrength = SafePositive(JIGGLE_PARAMS.y, 1.0);
     float zoneStrength = ZoneStrengthOverride(activeZone);
     if (zoneStrength > 0.0)
@@ -375,10 +390,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         : (pokeActive ? capture.xyz * pokeDirSign : float3(0.0, 0.0, 0.0));
     float3 rawTarget = PullTowardLimit(rawDrag * strength, maxOffset);
 
-    float follow = saturate(SafePositive(POLISH_PARAMS.w, 0.12));
-    float grabDamping = saturate(SafePositive(PHYS_PARAMS.x, 0.86) * SafePositive(globalDampingMult, 1.0));
-    float grabSpring = SafePositive(PHYS_PARAMS.y, 0.176) * SafePositive(JIGGLE_MULTIPLIERS.w, 1.0);
-    float releaseSpring = SafePositive(PHYS_PARAMS.w, 0.055) * SafePositive(JIGGLE_MULTIPLIERS.w, 1.0);
+    float follow = saturate(polish.x);
+    float grabDamping = saturate(physics.x * globalDampingMult);
+    float grabSpring = physics.y * SafePositive(JIGGLE_MULTIPLIERS.w, 1.0);
+    float releaseSpring = physics.w * SafePositive(JIGGLE_MULTIPLIERS.w, 1.0);
     float step = SimulationStep();
     float previousStep = clamp(SafePositive(previous.w, 1.0), 0.05, 8.0);
     float previousTargetStep = clamp(SafePositive(prevFiltered.w, 1.0), 0.05, 8.0);
@@ -391,7 +406,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float3 velocity = (current.xyz - previous.xyz) / previousStep;
     bool justReleased = (!held && wasCapture) || (pokeWasActive && !pokeActive);
-    if (justReleased) velocity *= SafePositive(POLISH_PARAMS.y, 1.10);
+    if (justReleased) velocity *= polish.y;
 
     // Release damping starts more flexible right after a big/hard release
     // and decays back to steady-state ($ll_jiggle_mult_damping) over a
@@ -407,14 +422,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         // "Distance and click strength" both collapse to the same signal
         // here: how far it was stretched right up to the moment of release.
         float releaseIntensity = maxOffset > 0.0 ? saturate(length(current.xyz) / maxOffset) : 0.0;
-        releaseDampingMult = lerp(steadyDampingMult, SafePositive(RELEASE_BOOST.x, 1.05), releaseIntensity);
+        float boost = SafePositive(RELEASE_BOOST.x, 1.05);
+        releaseDampingMult = lerp(steadyDampingMult, hasZonePhysics ? steadyDampingMult * boost : boost, releaseIntensity);
     }
     else if (!simulateLocked)
     {
         float decayRetain = saturate(SafePositive(RELEASE_BOOST.y, 0.92));
         releaseDampingMult = steadyDampingMult + (releaseDampingMult - steadyDampingMult) * pow(decayRetain, step);
     }
-    float releaseDamping = saturate(SafePositive(PHYS_PARAMS.z, 0.96) * releaseDampingMult);
+    float releaseDamping = saturate(physics.z * releaseDampingMult);
 
     float damping = simulateLocked ? grabDamping : releaseDamping;
     float spring = simulateLocked ? grabSpring : releaseSpring;

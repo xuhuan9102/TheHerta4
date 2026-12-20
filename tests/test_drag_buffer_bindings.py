@@ -308,3 +308,125 @@ class DragBufferBindingTests(unittest.TestCase):
                             self.assertEqual(length, 0)
             finally:
                 runner.close()
+
+    def test_screen_physics_uses_locked_zone_and_global_multipliers(self):
+        root = Path(__file__).resolve().parents[1] / "Toolset"
+        sections = {"[Screen]": [
+            "cs = " + str(root / "drag_interaction/rzm_jiggle_screen_state.hlsl"),
+            "cs-t67 = ref ResourceHit", "cs-t75 = ref ResourceZones",
+            "cs-t77 = ref ResourcePhysics", "cs-u0 = ref ResourceScreen",
+            "cs-u1 = ref ResourcePath", "Dispatch = 1, 1, 1",
+        ]}
+        with tempfile.TemporaryDirectory() as temp:
+            runner = self.runtime.GeneratedCloth(temp, sections, {})
+            try:
+                zones = np.zeros((6, 4), np.float32)
+                zones[1::2, 1] = 1.0
+                zones[1::2, 0] = 2.0  # legacy override must not affect new records
+                profiles = np.zeros_like(zones)
+                profiles[0:2] = [[0.4, 0.2, 0.7, 0.1], [0.5, 1.2, 0, 1]]
+                profiles[4:6] = [[0.8, 0.5, 0.3, 0.4], [0.9, 1.6, 0, 1]]
+                runner.external("ResourceZones", zones, 16, 2)
+                runner.external("ResourcePhysics", profiles, 16, 2)
+                runner.external("ResourcePath", np.zeros(3, np.float32), 4, 41, flags=136)
+                runner.params[68] = [.25, 1, 1.5, 1]
+                runner.params[70] = [.86, .176, .96, .055]
+                runner.params[71] = [.5, 1.18, 1, .12]
+                runner.params[72] = [0, 1, 1, 0.5]
+                runner.params[73] = [0.6, 1, .5, 1]
+                runner.params[76] = [1 / 60, 1, 1, 0]
+                runner.params[97] = [1, .92, 0, 0]
+                for zone in (0, 2):
+                    hit = np.zeros((15, 4), np.float32)
+                    hit[0] = [0, .01, 0, 1]
+                    hit[1, 3] = 7
+                    hit[5, 2] = 1
+                    hit[7, 3] = zone
+                    hit[8] = [1, 0, 0, 1]
+                    hit[9] = [0, 1, 0, 1]
+                    runner.external("ResourceHit", hit, 16, structured=True)
+                    state = runner.external("ResourceScreen", np.zeros((15, 4), np.float32), 16, 2, flags=136)
+
+                    def read_state():
+                        return runner.gpu.read_bytes(state.pointer, state.size).view("<f4").reshape(-1, 4).copy()
+
+                    runner.params[67] = [400, 500, 0, 1]
+                    runner.params[69] = [400, 500, 1920, 1080]
+                    runner.execute("Screen")
+                    self.assertEqual(read_state()[9, 0], zone)
+                    # Hover over the other zone while the current one remains captured.
+                    hit[7, 3] = 2 - zone
+                    runner.external("ResourceHit", hit, 16, structured=True)
+                    runner.params[69, 0] = 600
+                    runner.execute("Screen")
+                    old = read_state()
+                    grab_damping, grab_spring, release_damping, release_spring = profiles[zone * 2]
+                    follow, kick = profiles[zone * 2 + 1, :2]
+                    raw_drag_length = (200 / 1080) * np.sqrt(1.25)
+                    expected_target_length = 0.5 * (1 - np.exp(-raw_drag_length / 0.5)) * follow
+                    self.assertAlmostEqual(float(np.linalg.norm(old[4, :3])), expected_target_length, places=5)
+                    np.testing.assert_allclose(old[0, :3], old[4, :3] * grab_spring * 0.5, atol=1e-6)
+
+                    runner.execute("Screen")
+                    held = read_state()
+                    expected = old[0, :3] + (old[0, :3] - old[1, :3]) * grab_damping * 0.6
+                    expected += (held[4, :3] - old[0, :3]) * grab_spring * 0.5
+                    np.testing.assert_allclose(held[0, :3], expected, atol=1e-6)
+                    self.assertEqual(held[9, 0], zone)
+
+                    runner.params[67, 3] = 0
+                    runner.execute("Screen")
+                    released = read_state()
+                    expected = held[0, :3] + (held[0, :3] - held[1, :3]) * kick * release_damping * 0.6
+                    expected += (released[4, :3] - held[0, :3]) * release_spring * 0.5
+                    np.testing.assert_allclose(released[0, :3], expected, atol=1e-6)
+                    self.assertEqual(released[9, 0], zone)
+            finally:
+                runner.close()
+
+    def test_efmi_release_uses_each_zones_physics(self):
+        shader = Path(__file__).resolve().parents[1] / "Toolset/drag_interaction_efmi/efmi_simulate.hlsl"
+        sections = {"[Simulate]": [
+            "cs = " + str(shader), "cs-t0 = ref ResourceCandidate",
+            "cs-t1 = ref ResourceZones", "cs-t5 = ref ResourcePhysics",
+            "cs-u0 = ref ResourceState", "Dispatch = 4, 1, 1",
+        ]}
+        with tempfile.TemporaryDirectory() as temp:
+            runner = self.runtime.GeneratedCloth(temp, sections, {})
+            try:
+                zones = np.zeros((512, 4), np.float32)
+                zones[1::2, 0] = 2.0
+                profiles = np.zeros_like(zones)
+                profiles[4:6] = [[.4, .2, .7, .1], [.5, 1.2, 0, 1]]
+                profiles[14:16] = [[.8, .5, .3, .4], [.9, 1.6, 0, 1]]
+                initial = np.zeros((1030, 4), np.float32)
+                initial[3] = [1, 1, 1, 7351]
+                for zone in (2, 7):
+                    slot = 6 + zone * 4
+                    initial[slot:slot + 4] = [[.1, 0, 0, 1], [.05, 0, 0, 1],
+                                               [.15, 0, 0, 1], [.12, 0, 0, 0]]
+                runner.external("ResourceCandidate", np.zeros((32, 4), np.float32), 16, 2)
+                runner.external("ResourceZones", zones, 16, 2)
+                runner.external("ResourcePhysics", profiles, 16, 2)
+                state = runner.external("ResourceState", initial, 16, 2, flags=136)
+                runner.params[150, 3] = 1
+                runner.params[152, 3] = .1
+                runner.params[153] = [1 + 1 / 60, 1, .5, 0]
+                runner.params[160, 0] = .6
+                runner.params[163] = [1, .5, .5, 1]
+                runner.params[164] = [1, 1, 0, 0]
+                runner.params[165] = [1, .92, 0, 0]
+                runner.execute("Simulate")
+                result = runner.gpu.read_bytes(state.pointer, state.size).view("<f4").reshape(-1, 4)
+                for zone in (2, 7):
+                    slot = 6 + zone * 4
+                    step = float(result[slot + 1, 3])
+                    release_damping, release_spring = profiles[zone * 2, 2:]
+                    follow, kick = profiles[zone * 2 + 1, :2]
+                    target = .15 + .03 * .35 * step - .15 * (1 - (1 - follow * .55) ** step)
+                    velocity = .05 * kick * (release_damping * .6) ** step
+                    expected = .1 + (velocity + (target - .1) * release_spring * .5 * step) * step
+                    self.assertAlmostEqual(float(result[slot, 0]), expected, places=6)
+                    self.assertAlmostEqual(float(result[slot + 2, 0]), target, places=6)
+            finally:
+                runner.close()

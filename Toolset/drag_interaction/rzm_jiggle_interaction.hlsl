@@ -73,6 +73,7 @@
 //   [7].xyz = frozen screen-down axis, vb0 local space
 //   [7].w   = axis-valid flag
 //   [8].x   = previous-frame mouse-held flag
+//   [8].y   = locked zone ID for locally simulated physics
 
 struct VertexAttributes {
     float3 position;
@@ -93,6 +94,7 @@ Buffer<float4> SharedInteractionState           : register(t71);
 Buffer<float4> PathVectors                      : register(t73);
 Buffer<float> PathProgressState                 : register(t74);
 Buffer<float4> ZoneParams                       : register(t75);
+Buffer<float4> ZonePhysics                      : register(t77);
 // Collision (anti-clipping): baked at export from the collider's vb0 subset.
 //   t76 = interleaved point cloud (position float4 + unit normal float4 per point)
 //   t79 = per-vertex L0 contact data (q0.xyz,t0)(n0.xyz,valid)
@@ -1741,6 +1743,13 @@ void main(uint3 threadID : SV_DispatchThreadID)
     bool sharedAlive = sharedCurrent.w > 0.5 && sharedCenter.w >= 0.0;
     float objectID = sharedAlive ? sharedCenter.w : (stateAlive ? stateCenter.w : capturedID);
     uint activeZone = ClampZoneID(ReadSharedInteraction(9u, float4(0.0, 0.0, 0.0, 0.0)).x);
+    uint hoveredZone = ClampZoneID(ReadCaptured(DETECT_SLOT_ZONE, 0).w);
+    if (!sharedAlive)
+    {
+        float4 localInput = ReadState(8u, 0.0);
+        bool newPress = mouseHeld && localInput.x < 0.5;
+        activeZone = (newPress || !stateAlive) ? hoveredZone : ClampZoneID(localInput.y);
+    }
 
     bool anyPathSlide = AnyPathSlideZone();
     bool idleFastPath = !sharedAlive
@@ -1819,6 +1828,20 @@ void main(uint3 threadID : SV_DispatchThreadID)
     float zoneFalloffPower = ZoneFalloffOverride(activeZone);
     if (zoneFalloffPower > 0.0)
         falloffPower = zoneFalloffPower;
+
+    uint physicsCount;
+    ZonePhysics.GetDimensions(physicsCount);
+    if (activeZone * 2u + 1u < physicsCount && ZonePhysics[activeZone * 2u + 1u].w > 0.5)
+    {
+        float4 physics = ZonePhysics[activeZone * 2u];
+        float2 polish = ZonePhysics[activeZone * 2u + 1u].xy;
+        grabDamping = physics.x;
+        grabSpring = physics.y;
+        releaseDamping = physics.z;
+        releaseSpring = physics.w;
+        targetFollow = saturate(polish.x);
+        releaseKick = polish.y;
+    }
 
     float mult_radius    = JIGGLE_MULTIPLIERS.y;
     float mult_strength  = JIGGLE_MULTIPLIERS.z;
@@ -1910,7 +1933,6 @@ void main(uint3 threadID : SV_DispatchThreadID)
     }
     else
     {
-        uint hoveredZone = ClampZoneID(ReadCaptured(DETECT_SLOT_ZONE, 0).w);
         ComputeNextPhysics(
             mouseHeld,
             hasCapturedID && !ZoneLinkageOnly(hoveredZone),
@@ -1946,6 +1968,7 @@ void main(uint3 threadID : SV_DispatchThreadID)
             nextInputFlags
         );
     }
+    nextInputFlags.y = (float)activeZone;
 
     // 【2026-10-14 修复 · 开启碰撞时回弹不得越过原位置】
     // 用户要求：在碰撞开启（CollisionSkinActive()）的情况下，松手后的回弹不得让顶点越过原始位置。

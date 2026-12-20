@@ -46,8 +46,11 @@ Buffer<float4> Candidate : register(t0);
 // t34-P1: per-zone physics overrides（ZZMI Zone*Override 同款——0 = 继承全局回退）：
 //   ZoneParams[z*2].y   = strength（拖拽强度覆盖）
 //   ZoneParams[z*2].z   = max_offset（拖拽最大位移覆盖）
-//   ZoneParams[z*2+1].x = damping（阻尼倍率覆盖，ZZMI ZoneDampingOverride 语义）
+//   ZoneParams[z*2+1].x = legacy damping multiplier override
 Buffer<float4> ZoneParams : register(t1);
+// Per-zone (grab damping, grab spring, release damping, release spring),
+// followed by (target follow, release kick, reserved, valid).
+Buffer<float4> ZonePhysics : register(t5);
 Buffer<float4> Centers : register(t2);
 // align-t3：每区烘焙表面法线（depth_pull 冻结法线源）
 Buffer<float4> GizmoNormals : register(t3);
@@ -148,13 +151,21 @@ void main(uint3 tid : SV_DispatchThreadID)
     float multRadius = IniParams[163].x > 0.0 ? IniParams[163].x : 1.0;
     float multSpring = IniParams[163].y > 0.0 ? IniParams[163].y : 1.0;
     float maxOffset  = zoneMaxOffset > 0.0 ? zoneMaxOffset : IniParams[153].z * multRadius;
-    // t42 P-2: damping override 改**替换**语义（ZZMI screen_state L332-333 同款：
-    // `globalDampingMult = override > 0 ? override : JIGGLE_MULT_EXTRA.x`）——
-    // override>0 时用 override 值**替换**全局 mult_damping（IniParams[160].x，
-    // 由生成器独立发射，不再烘焙进 [154]），否则用全局倍率；0 或未发射 →
-    // 回退 1.0。base 阻尼（[154].x/.z）保持独立，无双重乘。
+    float4 physics = float4(SafePositive(IniParams[154].x, 0.86),
+                            SafePositive(IniParams[154].y, 0.176),
+                            SafePositive(IniParams[154].z, 0.96),
+                            SafePositive(IniParams[154].w, 0.055));
+    float2 polish = float2(SafePositive(IniParams[162].z, 0.12), SafePositive(IniParams[162].x, 1.10));
+    uint physicsCount;
+    ZonePhysics.GetDimensions(physicsCount);
+    bool hasZonePhysics = z * 2u + 1u < physicsCount && ZonePhysics[z * 2u + 1u].w > 0.5;
+    if (hasZonePhysics)
+    {
+        physics = ZonePhysics[z * 2u];
+        polish = ZonePhysics[z * 2u + 1u].xy;
+    }
     float globalDampingMult = IniParams[160].x > 0.0 ? IniParams[160].x : 1.0;
-    float dampingMult = zoneDampingMult > 0.0 ? zoneDampingMult : globalDampingMult;
+    float dampingMult = (!hasZonePhysics && zoneDampingMult > 0.0) ? zoneDampingMult : globalDampingMult;
 
     // Hit gate (t26 F1): zone id 0 IS a valid zone, so the miss sentinel can
     // never be encoded as x == 0. A candidate is a hit only when its weight
@@ -344,7 +355,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 
     // ---- 目标平滑滤波（ZZMI L367-379；align-t3 新增——follow=0.12 是
     // ZZMI 手感的关键缺项（2026-09 B4 保留项随目标②一并替换））----
-    float follow = saturate(SafePositive(IniParams[162].z, 0.12));
+    float follow = saturate(polish.x);
     float3 targetVelocity = (filtered - prevFiltered) / prevTargetStep;
     prevFiltered = filtered;
     float targetFollow = grabbing ? follow : follow * 0.55;
@@ -360,7 +371,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     bool prevGrabbing = State[slot].w > 0.5;
     bool justReleased = prevGrabbing && !grabbing;
     if (justReleased && length(velocity) > 1e-6) {
-        velocity *= SafePositive(IniParams[162].x, 1.10);
+        velocity *= polish.y;
     }
 
     // 释放动态阻尼（ZZMI L385-406）：释放瞬间按拉伸强度 lerp(稳态, boost
@@ -372,8 +383,9 @@ void main(uint3 tid : SV_DispatchThreadID)
     if (justReleased)
     {
         float releaseIntensity = maxOffset > 0.0 ? saturate(length(x) / maxOffset) : 0.0;
+        float boost = SafePositive(IniParams[165].x, 1.05);
         releaseDampingMult = lerp(steadyDampingMult,
-                                  SafePositive(IniParams[165].x, 1.05), releaseIntensity);
+                                  hasZonePhysics ? steadyDampingMult * boost : boost, releaseIntensity);
     }
     else if (!grabbing)
     {
@@ -383,11 +395,11 @@ void main(uint3 tid : SV_DispatchThreadID)
     }
 
     float damping = grabbing
-        ? saturate(SafePositive(IniParams[154].x, 0.86) * dampingMult)
-        : saturate(SafePositive(IniParams[154].z, 0.96) * releaseDampingMult);
+        ? saturate(physics.x * dampingMult)
+        : saturate(physics.z * releaseDampingMult);
     float spring = grabbing
-        ? SafePositive(IniParams[154].y, 0.176) * multSpring
-        : SafePositive(IniParams[154].w, 0.055) * multSpring;
+        ? physics.y * multSpring
+        : physics.w * multSpring;
     velocity *= pow(saturate(damping), step);
     float3 next = ClampLength(x + (velocity + (filtered - x) * (spring * step)) * step,
                               maxOffset);

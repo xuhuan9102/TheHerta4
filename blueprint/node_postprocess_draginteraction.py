@@ -15,6 +15,7 @@ except ImportError:
 from .node_postprocess_base import SSMTNode_PostProcess_Base
 from . import deform_chain
 from .drag_collision import bake_sweep_order, bake_cloth_adjacency, surface_shader_sections
+from .drag_zone_physics import ZONE_PHYSICS_FIELDS, zone_physics_rows, zone_physics_values
 from .variable_registry import normalize_variable_name
 from ..common.drag_panel_visibility import normalize_zone_visibility_modes
 from ..common.object_prefix_helper import ObjectPrefixHelper, coerce_index
@@ -370,7 +371,14 @@ class SSMT_DragZoneSettings(bpy.types.PropertyGroup):
     strength: bpy.props.FloatProperty(name="拖拽强度", default=0.0, min=0.0)
     max_offset: bpy.props.FloatProperty(name="最大位移", default=0.0, min=0.0)
     falloff: bpy.props.FloatProperty(name="衰减", default=0.0, min=0.0)
-    damping: bpy.props.FloatProperty(name="阻尼", default=0.0, min=0.0)
+    damping: bpy.props.FloatProperty(name="旧版阻尼倍率覆盖", default=0.0, min=0.0, options={'HIDDEN'})
+    # 区域物理档案；节点的全局倍率在运行时统一乘入。
+    grab_damping: bpy.props.FloatProperty(name="抓取阻尼", description="抓取时的速度保留率，乘以全局阻尼倍率后限制在 0~1，越小阻尼越强", default=0.86, min=0.0)
+    grab_spring: bpy.props.FloatProperty(name="抓取弹簧", default=0.176, min=0.0)
+    release_damping: bpy.props.FloatProperty(name="释放阻尼", description="松手后的速度保留率，乘以全局阻尼倍率后限制在 0~1，越小阻尼越强", default=0.96, min=0.0)
+    release_spring: bpy.props.FloatProperty(name="释放弹簧", default=0.055, min=0.0)
+    target_follow: bpy.props.FloatProperty(name="目标跟随", default=0.12, min=0.0, max=1.0)
+    release_kick: bpy.props.FloatProperty(name="释放冲击", default=1.10, min=0.0)
     grabbable: bpy.props.BoolProperty(name="可抓取", default=True)
     drag_along_normal: bpy.props.BoolProperty(
         name="法线方向拖拽",
@@ -1102,17 +1110,18 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         default="",
     )
 
-    # ---- 全局物理档案（IniParams 70/71 字面量）----
+    # ---- 旧版全局物理档案（区域迁移与无区域回退）----
     # 注：phys_release_kick / phys_target_follow 的键名是历史错位——
     # phys_release_kick 实际写 w71（原作“目标跟随”槽，默认 0.12），
     # phys_target_follow 实际写 y71（原作“释放冲击”槽，默认 1.10）。
     # 为不改旧工程数值与已生成 ini，仅按实际槽位语义改显示名。
-    phys_grab_damping: bpy.props.FloatProperty(name="抓取阻尼", default=0.86)
-    phys_grab_spring: bpy.props.FloatProperty(name="抓取弹簧", default=0.176)
-    phys_release_damping: bpy.props.FloatProperty(name="释放阻尼", default=0.96)
-    phys_release_spring: bpy.props.FloatProperty(name="释放弹簧", default=0.055)
-    phys_release_kick: bpy.props.FloatProperty(name="目标跟随", default=0.12)
-    phys_target_follow: bpy.props.FloatProperty(name="释放冲击", default=1.10)
+    phys_grab_damping: bpy.props.FloatProperty(name="抓取阻尼", default=0.86, options={'HIDDEN'})
+    phys_grab_spring: bpy.props.FloatProperty(name="抓取弹簧", default=0.176, options={'HIDDEN'})
+    phys_release_damping: bpy.props.FloatProperty(name="释放阻尼", default=0.96, options={'HIDDEN'})
+    phys_release_spring: bpy.props.FloatProperty(name="释放弹簧", default=0.055, options={'HIDDEN'})
+    phys_release_kick: bpy.props.FloatProperty(name="目标跟随", default=0.12, options={'HIDDEN'})
+    phys_target_follow: bpy.props.FloatProperty(name="释放冲击", default=1.10, options={'HIDDEN'})
+    zone_physics_migrated: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
 
     # ---- 全局倍率（IniParams 72）----
     mult_radius: bpy.props.FloatProperty(name="半径倍率", default=1.0)
@@ -1287,6 +1296,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
 
     def init(self, context):
         super().init(context)
+        self.zone_physics_migrated = True
         self.drag_system_mode_default = 2 if self.drag_enabled_default else 1
         self.drag_mode_initialized = True
         # EFMI 权重预览注册（t28：不依赖导出——节点创建即尝试注册，幂等；
@@ -1300,6 +1310,18 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 _ensure_efmi_preview_running(self)
         except Exception:
             pass
+
+    def _migrate_zone_physics(self):
+        if self.zone_physics_migrated:
+            return
+        for item in self.zone_objects:
+            if item.zone_object is None:
+                continue
+            settings = item.zone_object.ssmt_drag_zone
+            for (field, _, _), value in zip(ZONE_PHYSICS_FIELDS, zone_physics_values(self, settings)):
+                if not settings.is_property_set(field):
+                    setattr(settings, field, value)
+        self.zone_physics_migrated = True
 
     def _default_drag_system_mode(self):
         if not getattr(self, "drag_mode_initialized", False):
@@ -1444,16 +1466,6 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         row.prop(self, "ui_zone_variable_name", text="")
 
         box = layout.box()
-        box.label(text="全局物理档案（弹簧常数）", icon='PHYSICS')
-        col = box.column(align=True)
-        col.prop(self, "phys_grab_damping")
-        col.prop(self, "phys_grab_spring")
-        col.prop(self, "phys_release_damping")
-        col.prop(self, "phys_release_spring")
-        col.prop(self, "phys_release_kick")
-        col.prop(self, "phys_target_follow")
-
-        box = layout.box()
         box.label(text="全局倍率", icon='MODIFIER')
         col = box.column(align=True)
         col.prop(self, "mult_radius")
@@ -1516,7 +1528,10 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 sub.prop(obj.ssmt_drag_zone, "strength")
                 sub.prop(obj.ssmt_drag_zone, "max_offset")
                 sub.prop(obj.ssmt_drag_zone, "falloff")
-                sub.prop(obj.ssmt_drag_zone, "damping")
+                physics_box = sub.box()
+                physics_box.label(text="区域物理参数", icon='PHYSICS')
+                for field, _, _ in ZONE_PHYSICS_FIELDS:
+                    physics_box.prop(obj.ssmt_drag_zone, field)
                 sub.prop(obj.ssmt_drag_zone, "grabbable")
                 sub.prop(obj.ssmt_drag_zone, "drag_along_normal")
                 sub.prop(obj.ssmt_drag_zone, "cloth_wear_enabled")
@@ -2928,13 +2943,16 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         entries = self._collect_enabled_zone_entries()
         capacity = self._zone_capacity(entries)
         params = np.zeros((capacity * 2, 4), dtype=np.float32)
+        physics = np.zeros_like(params)
         paths = np.zeros((capacity, 4), dtype=np.float32)
 
         if not entries:
             # 与旧版“无区域时 zone0 全模型”回退一致。
             params[1] = (0.0, 1.0, 0.0, 1.0)
+            physics[:2] = zone_physics_rows(self)
         for zone_id, empty in entries:
             settings = empty.ssmt_drag_zone
+            physics[zone_id * 2:zone_id * 2 + 2] = zone_physics_rows(self, settings)
             params[zone_id * 2 + 0] = (
                 float(settings.radius),
                 float(settings.strength),
@@ -2954,6 +2972,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         res_dir = os.path.join(mod_export_path, "res", "drag_interaction")
         os.makedirs(res_dir, exist_ok=True)
         params.tofile(os.path.join(res_dir, f"ZoneParams_{ns}.buf"))
+        physics.tofile(os.path.join(res_dir, f"ZonePhysics_{ns}.buf"))
         paths.tofile(os.path.join(res_dir, f"PathVectors_{ns}.buf"))
         if self._feature_skd():
             _total_slots, _zone_bases, _zone_stage_counts = self._drag_drive_buffer_layout()
@@ -5161,6 +5180,10 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 "type = Buffer", "format = R32G32B32A32_FLOAT",
                 f"filename = {res}/ZoneParams_{ns}.buf",
             ],
+            f"[ResourceDragZonePhysics_{ns}]": [
+                "type = Buffer", "format = R32G32B32A32_FLOAT",
+                f"filename = {res}/ZonePhysics_{ns}.buf",
+            ],
             f"[ResourceDragViewportFrameAPI_{ns}]": ["type = RWBuffer", "format = R32_FLOAT", "array = 16"],
             f"[ResourceDragBakeRT_{ns}]": [
                 # 与原作 ResourceLLBakeRT 完全一致：bind_flags 声明渲染目标+着色器资源，
@@ -5866,6 +5889,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             f"cs-t73 = ResourceDragPathVectors_{ns}",
             f"cs-t74 = ResourceDragPathProgressState_{cn}_{ns}",
             f"cs-t75 = ResourceDragZoneParams_{ns}",
+            f"cs-t77 = ResourceDragZonePhysics_{ns}",
             f"cs-u6 = ResourceDragJiggleState_{cn}_{ns}",
         ])
         if collision_grid:
@@ -5948,7 +5972,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             "cs-u5 = null",
             f"ResourceDragJiggleWrite_{cn}_{ns} = ref ResourceDragJiggleTempVB0_{cn}_{ns}",
             f"run = CustomShaderDragPublish{cn}_{ns}",
-            "cs-u6 = null", "cs-t71 = null",
+            "cs-u6 = null", "cs-t71 = null", "cs-t77 = null",
             "cs-u3 = null", "cs-u2 = null", "cs-t88 = null",
             "",
             "post x69 = $back_x69", "post y69 = $back_y69",
@@ -6083,10 +6107,11 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         lines.extend([
             f"cs-t67 = {pinned_info}",
             f"cs-t75 = ResourceDragZoneParams_{ns}",
+            f"cs-t77 = ResourceDragZonePhysics_{ns}",
             f"cs-u0 = {screen_state}",
             f"cs-u1 = {path_state}",
             "dispatch = 1, 1, 1",
-            "post cs-u0 = null", "post cs-u1 = null", "post cs-t67 = null",
+            "post cs-u0 = null", "post cs-u1 = null", "post cs-t67 = null", "post cs-t77 = null",
         ])
         sections[sec] = lines
 
@@ -8553,13 +8578,33 @@ classes = (
 )
 
 
+def _migrate_all_zone_physics(*args):
+    for tree in bpy.data.node_groups:
+        for node in tree.nodes:
+            if node.bl_idname == SSMTNode_PostProcess_DragInteraction.bl_idname:
+                try:
+                    node._migrate_zone_physics()
+                except (AttributeError, RuntimeError) as error:
+                    print(f"[DragInteraction] 区域物理参数迁移失败：{error}")
+
+
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Object.ssmt_drag_zone = bpy.props.PointerProperty(type=SSMT_DragZoneSettings)
+    bpy.app.handlers.persistent(_migrate_all_zone_physics)
+    bpy.app.handlers.load_post.append(_migrate_all_zone_physics)
+    if hasattr(bpy.data, "node_groups"):
+        _migrate_all_zone_physics()
+    else:
+        bpy.app.timers.register(_migrate_all_zone_physics, first_interval=0.0)
 
 
 def unregister():
+    if _migrate_all_zone_physics in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_migrate_all_zone_physics)
+    if bpy.app.timers.is_registered(_migrate_all_zone_physics):
+        bpy.app.timers.unregister(_migrate_all_zone_physics)
     _preview_cleanup()
     # t30：EFMI 权重预览 handler 生命周期——插件注销时一并拆卸（非 EFMI 环境
     # 该模块未导入/无 handler，guarded 幂等）
