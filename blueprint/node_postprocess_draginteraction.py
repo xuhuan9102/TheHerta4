@@ -4,7 +4,7 @@ import re
 import struct
 import shutil
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 
 try:
     import numpy as np
@@ -234,6 +234,7 @@ DRAG_OBJVIS_LINE_RE = re.compile(r'^\s*\$ssmtdrag_objvis_[\w]*\s*=\s*1\s*$')
 
 # 导出的着色器在 ini 中的引用路径（mod 根 → res/drag_interaction/）
 RES_SHADER_DIR = "res/drag_interaction"
+SHARED_BONE_HOOK = "; SSMT shared bone drag hook"
 BONE_DRAW_DETECT_INPUTS = (
     ("VB0", "vb0"),
     ("RT", "o0"),
@@ -1712,7 +1713,11 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
 
     @staticmethod
     def _remove_existing_draw_hooks(sections):
-        for section_name, lines in sections.items():
+        for section_name, lines in list(sections.items()):
+            if (section_name.startswith("[CommandListDragBoneDraw_")
+                    and lines and lines[0].strip() == SHARED_BONE_HOOK):
+                del sections[section_name]
+                continue
             cleaned_lines = []
             index = 0
             while index < len(lines):
@@ -5337,7 +5342,6 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         # 缺省时退到与 dispatch 相同的 100000 假设。
         _vc = int(comp.get("vertex_count", 0) or 0) or 100000
         comp_resources = {
-            f"[ResourceDragHookInputVB0_{cn}_{ns}]": [],
             f"[ResourceDragDetect{cn}ObjectMap_{ns}]": [
                 "type = Buffer", "format = R32G32B32A32_FLOAT",
                 f"filename = {res_dir}/{stem}ObjectMap.buf",
@@ -6633,28 +6637,21 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         for sec, lines in probe_resources.items():
             sections.setdefault(sec, lines)
 
-        # ShaderOverride：拦截游戏 UI 绘制帧，armed 时跑探针（hash 为 ZZZ UI 帧，照原作）
-        so = f"[ShaderOverrideDragViewportLayoutProbe_{ns}]"
-        if so not in sections:
-            sections[so] = [
-                "hash = cdc90aee00e7900d",
-                "allow_duplicate_hash = true",
-                f"if $ssmtdrag_viewport_probe_armed_{ns} == 1",
-                f"\tpost run = CustomShaderDragViewportLayoutProbe_{ns}",
-                "endif",
-            ]
-        # 展示页窗口 quad：与 cdc90aee 同族（o0 变换逐条一致，仅 o3 不同——
-        # 探针 GS 只消费 SV_Position，同一套复刻 VS 可直接复用）。
-        # 展示页的角色窗口区域由它绘制，多钩一个 hash 提高窗口矩形的捕获率。
-        so2 = f"[ShaderOverrideDragViewportLayoutProbe2_{ns}]"
-        if so2 not in sections:
-            sections[so2] = [
-                "hash = 8509ae6f43c21eb0",
-                "allow_duplicate_hash = true",
-                f"if $ssmtdrag_viewport_probe_armed_{ns} == 1",
-                f"\tpost run = CustomShaderDragViewportLayoutProbe_{ns}",
-                "endif",
-            ]
+        # Both UI passes can run for every loaded mod. Wait for this character's
+        # draw hook in the current frame, not its visibility on the previous one.
+        armed = f"if $ssmtdrag_viewport_probe_armed_{ns} == 1"
+        visible = f"{armed} && $ssmtdrag_drawn_{ns} == 1"
+        run = f"post run = CustomShaderDragViewportLayoutProbe_{ns}"
+        for suffix, shader_hash in (("", "cdc90aee00e7900d"), ("2", "8509ae6f43c21eb0")):
+            key = f"[ShaderOverrideDragViewportLayoutProbe{suffix}_{ns}]"
+            body = sections.setdefault(key, [
+                f"hash = {shader_hash}", "allow_duplicate_hash = true", visible, "\t" + run, "endif",
+            ])
+            # Re-exporting an existing file retains its sections. Only upgrade
+            # the old guard around our own call, preserving any custom guards.
+            for index, line in enumerate(body[:-1]):
+                if line.strip() == armed and body[index + 1].strip() == run:
+                    body[index] = line.replace(armed, visible)
 
         # GS 探针：读 ViewportSource（角色 RT）→ 8×1 LayoutData
         probe_sec = f"[CustomShaderDragViewportLayoutProbe_{ns}]"
@@ -6740,11 +6737,14 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 if p_idx in scoped_parts or oid is not None:
                     sites.setdefault(record["section"], {})[record["line_index"]] = (p_idx, oid)
         comp["bone_draw_scoped_sections"] = scoped_sections = set()
+        reserved = {name.casefold() for name in sections}
         for section, items in sites.items():
             lines = sections.get(section)
             if not lines:
                 continue
             inputs = bone_draw_palettes(sections, lines)
+            counts = Counter(p_idx for p_idx, _ in items.values())
+            hooks = {}
             for line_idx, (p_idx, oid) in sorted(items.items(), reverse=True):
                 target = ""
                 if 0 <= line_idx < len(lines):
@@ -6752,7 +6752,26 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 if not re.match(r"(?:drawindexed(?:instanced)?|run)\s*=", target):
                     continue
                 if p_idx in scoped_parts:
-                    self._insert_drag_in_bone_draw(sections, lines, line_idx, comp, p_idx, ns, inputs, oid)
+                    # Only share the generated body within this section and part.
+                    # Each call sees the current draw's palette, camera and bindings.
+                    if p_idx not in hooks:
+                        before, after = self._bone_draw_hook(sections, comp, p_idx, ns, inputs)
+                        command = f"CommandListDragBoneDraw_{cn}P{p_idx}_{ns}"
+                        key = f"[{command}]"
+                        if counts[p_idx] > 1 and key.casefold() not in reserved:
+                            sections[key] = [SHARED_BONE_HOOK, *before[1:-1]]
+                            reserved.add(key.casefold())
+                            before = [before[0], f"run = {command}", before[-1]]
+                        hooks[p_idx] = before, after
+                    before, after = hooks[p_idx]
+                    draw = lines[line_idx]
+                    indent = draw[:len(draw) - len(draw.lstrip())]
+                    # The visibility flag belongs to the original switch branch.
+                    if oid is not None:
+                        before = [*before[:-1], f"$ssmtdrag_objvis_{ns}_{oid} = 1", before[-1]]
+                    lines[line_idx:line_idx + 1] = [
+                        *(indent + line for line in before), draw, *(indent + line for line in after),
+                    ]
                     scoped_sections.add(section)
                     continue
                 window = lines[max(0, line_idx - 4):line_idx]
@@ -6782,10 +6801,17 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         #    那一笔绘制，上面第 2) 步的段级 part 钩子（vb0 换绑）天然作用在它上面，
         #    当年「命令列表内层 vb0 传播不到 run = 嵌套绘制」的缺口不复存在。
 
-    def _insert_drag_in_bone_draw(self, sections, lines, index, comp, p_idx, ns, inputs, oid):
+    @staticmethod
+    def _cloth_saves_draw_bindings(comp):
+        # The generated cloth Bind/Restore pair already brackets the entire
+        # drag hook, including ordinary jiggle when simulation is inactive.
+        return bool(comp.get("cloth") and comp.get("cloth_bind") and comp.get("cloth_restore"))
+
+    def _bone_draw_hook(self, sections, comp, p_idx, ns, inputs):
         cn = comp["comp_name"]
-        for slot in (0, 2):
-            sections.setdefault(f"[ResourceDragSavedVB{slot}_{cn}_{ns}]", [])
+        if not self._cloth_saves_draw_bindings(comp):
+            for slot in (0, 2):
+                sections.setdefault(f"[ResourceDragSavedVB{slot}_{cn}_{ns}]", [])
         sections.setdefault(f"[ResourceDragLastSourceVB0_{cn}_{ns}]", [])
         part_tag = f"{cn}P{p_idx}_{ns}"
         if self._part_supports_detection(comp, comp["parts"][p_idx]):
@@ -6795,23 +6821,20 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
             constants = sections.setdefault("[Constants]", [])
             if declaration not in constants:
                 constants.append(declaration)
-        draw = lines[index]
-        indent = draw[:len(draw) - len(draw.lstrip())]
         before = self._build_hook_block(comp, p_idx, ns, bone_draw=inputs)
-        if oid is not None:
-            before.insert(-1, f"$ssmtdrag_objvis_{ns}_{oid} = 1")
         after = [f"; --- DRAG HOOK BEGIN restore_{cn}_{ns} ---"]
         if comp.get("cloth_restore"):
             after.append(f"run = {comp['cloth_restore']}")
-        for slot in (2, 0):
-            resource = f"ResourceDragSavedVB{slot}_{cn}_{ns}"
-            after.extend((f"vb{slot} = ref {resource}", f"{resource} = null"))
+        if not self._cloth_saves_draw_bindings(comp):
+            for slot in (2, 0):
+                resource = f"ResourceDragSavedVB{slot}_{cn}_{ns}"
+                after.extend((f"vb{slot} = ref {resource}", f"{resource} = null"))
         if comp.get("cloth_bone_input"):
             from .drag_cloth import bind_bone_matrix_input
 
             after.extend(bind_bone_matrix_input(comp, ns, {}))
         after.append(f"; --- DRAG HOOK END restore_{cn}_{ns} ---")
-        lines[index:index + 1] = [*(indent + line for line in before), draw, *(indent + line for line in after)]
+        return before, after
 
     @classmethod
     def _find_part_hook_insert_index(cls, lines, part):
@@ -6863,22 +6886,21 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
         cn = comp["comp_name"]
         part_tag = f"{cn}P{p_idx}"
         temp_vb0 = f"ResourceDragJiggleTempVB0_{cn}_{ns}"
-        input_vb0 = f"ResourceDragHookInputVB0_{cn}_{ns}"
         vertex_stride = self._get_vertex_attribute_layout("position")[0]
         vertex_count = int(comp.get("vertex_count", 0) or 0) or 100000
-        input_ready = f"{input_vb0}->size >= {vertex_count * vertex_stride}"
+        input_ready = f"vb0->size >= {vertex_count * vertex_stride}"
         last_dispatch = f"$ssmtdrag_last_dispatch_{cn}_{ns}"
         lines = [f"\t; --- DRAG HOOK BEGIN {part_tag}_{ns} ---"]
         if bone_draw is not None:
-            for slot in (0, 2):
-                lines.append(f"ResourceDragSavedVB{slot}_{cn}_{ns} = ref vb{slot}")
+            if not self._cloth_saves_draw_bindings(comp):
+                for slot in (0, 2):
+                    lines.append(f"ResourceDragSavedVB{slot}_{cn}_{ns} = ref vb{slot}")
             if comp.get("cloth_bone_input"):
                 from .drag_cloth import bind_bone_matrix_input
 
                 lines.extend(bind_bone_matrix_input(comp, ns, bone_draw))
         if comp.get('cloth_bind'):
             lines.append('\trun = ' + comp['cloth_bind'])
-        lines.append(f"\t{input_vb0} = ref vb0")
         if self.enable_viewport_probe:
             # 视口探针快照：armed 时抓本帧角色渲染 RT 供探针分析视口矩形。
             # 注意：条件里不能写 ResourceDragViewportSource === null —— 该资源是
@@ -6891,8 +6913,19 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 "\tendif",
             ])
         lines.append(f"\t$ssmtdrag_drawn_{ns} = 1")
-        if include_detect and self._part_supports_detection(comp, comp["parts"][p_idx]):
-            gate = f"\tif {drag_mode_var} >= 1 && $ObjectDetectAllowed_{ns} == 1 && {input_ready}"
+        detect = include_detect and self._part_supports_detection(comp, comp["parts"][p_idx])
+        cloth_var = f"$ssmtcloth_{ns}_{cn}_" if comp.get('cloth') else None
+        can_jiggle = f"{drag_mode_var} >= 2 && $ssmtdrag_mode_{ns} == 1"
+        if cloth_var:
+            can_jiggle += f" && ({cloth_var}slot == 0 || {cloth_var}intent == 1 || $isMouseButtonDown == 0)"
+        # Keep GPU queries behind a scalar branch even on runtimes with eager
+        # logical expressions. Bake/Detect consume the same input as jiggle.
+        active = can_jiggle
+        if detect:
+            active = f"{drag_mode_var} >= 1 && ($ObjectDetectAllowed_{ns} == 1 || $ssmtdrag_mode_{ns} == 1)"
+        lines.extend((f"\tif {active}", f"\t\tif {input_ready}"))
+        active_start = len(lines)
+        if detect:
             commands = [f"run = CustomShaderDragBake{part_tag}_{ns}",
                         f"run = CustomShaderDragDetect{part_tag}_{ns}"]
             if bone_draw is not None:
@@ -6904,8 +6937,7 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 # Multiple views can reuse the same skinned VB0 in one frame.
                 conditions = [f"frame_number != {last_frame}",
                               *(f"@{source} !== @{resource}" for resource, source in inputs.items())]
-                gate += " && (" + " || ".join(conditions) + ")"
-                commands = [
+                view_commands = [
                     "local $drag_view_area = o0->width * o0->height",
                     f"if {view_frame} != frame_number || $drag_view_area >= {view_area}",
                     f"\tif {view_frame} == frame_number && $drag_view_area > {view_area}",
@@ -6918,24 +6950,23 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                     *(f"\t{line}" for line in commands),
                     "endif",
                 ]
+                commands = ["if " + " || ".join(conditions),
+                            *(f"\t{line}" for line in view_commands), "endif"]
             lines.extend([
                 # 悬停检测不要求 Alt（与实机验证过的可用配置一致）：
                 # 模式开关（drag_mode_var >= 1）打开即检测，Alt 只门控实际形变（jiggle 门）。
-                gate,
+                f"\tif $ObjectDetectAllowed_{ns} == 1",
                 *(f"\t\t{line}" for line in commands),
                 "\tendif",
+                f"\tif {can_jiggle}",
             ])
-        cloth_var = f"$ssmtcloth_{ns}_{cn}_" if comp.get('cloth') else None
-        can_jiggle = f"\tif {drag_mode_var} >= 2 && $ssmtdrag_mode_{ns} == 1 && {input_ready}"
         dispatch = f"\t\tif time != {last_dispatch}"
         if cloth_var:
-            can_jiggle += f" && ({cloth_var}slot == 0 || {cloth_var}intent == 1 || $isMouseButtonDown == 0)"
             dispatch += f" || {cloth_var}jiggle_dispatch_slot != {cloth_var}jiggle_slot"
         track_source = bool(cloth_var) or bone_draw is not None
         if track_source:
             saved_source = f"ResourceDragLastSourceVB0_{cn}_{ns}"
             dispatch += " || $drag_source_changed"
-        lines.append(can_jiggle)
         if cloth_var:
             lines += [
                 f"\t\t{cloth_var}jiggle_slot = 0",
@@ -6970,9 +7001,12 @@ class SSMTNode_PostProcess_DragInteraction(SSMTNode_PostProcess_Base):
                 lines += blend
         if cloth_var:
             lines += [f"\t\t{cloth_var}overlay_time = time"]
+        if detect:
+            lines.append("\tendif")
+        padding = "\t\t" if detect else "\t"
+        lines[active_start:] = [padding + line for line in lines[active_start:]]
         lines.extend([
-            "\tendif",
-            f"\t{input_vb0} = null",
+            "\t\tendif", "\tendif",
             *(['\trun = ' + comp['cloth_publish']] if comp.get('cloth_publish') else []),
             *(['\tpost run = ' + comp['cloth_restore']] if comp.get('cloth_publish') and bone_draw is None else []),
             f"\t; --- DRAG HOOK END {part_tag}_{ns} ---",

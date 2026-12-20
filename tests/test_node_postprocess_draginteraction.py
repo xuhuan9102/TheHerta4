@@ -1830,6 +1830,30 @@ class DragNodeEmitTests(unittest.TestCase):
             self.assertIn("ResourceDragJiggleTempVB0_abc123_43191_testns", line)
             self.assertNotIn("ShadowVB", line)
 
+    def test_viewport_probe_requires_current_draw_on_both_ui_passes(self):
+        node, sections, comps = self._emit(enable_viewport_probe=True)
+        node._emit_present_and_constants(sections, comps, "testns")
+        old = "if $ssmtdrag_viewport_probe_armed_testns == 1"
+        gate = old + " && $ssmtdrag_drawn_testns == 1"
+        for suffix in ("", "2"):
+            key = f"[ShaderOverrideDragViewportLayoutProbe{suffix}_testns]"
+            body = sections[key]
+            assert body[2:] == [gate, "\tpost run = CustomShaderDragViewportLayoutProbe_testns", "endif"]
+            body[2] = old
+            node._emit_viewport_probe_sections(sections, "testns")
+            assert sections[key][2] == gate
+            body[2] = "if $custom"
+            node._emit_viewport_probe_sections(sections, "testns")
+            assert sections[key][2] == "if $custom"
+        present = [line.strip() for line in sections["[Present]"]]
+        assert "post $ssmtdrag_drawn_testns = 0" in present
+        # The timer stays independent of visibility so that a newly visible
+        # character can supply the viewport in its very first armed frame.
+        arm = next(line for line in present if "time >= $ssmtdrag_viewport_probe_next_time" in line)
+        assert "$ssmtdrag_drawn" not in arm
+        hook = node._build_hook_block(comps[0], 0, "testns")
+        assert any(line.strip() == "$ssmtdrag_drawn_testns = 1" for line in hook)
+
     def test_bone_skinning_feeds_drag_for_each_draw_and_bindings_are_restored(self):
         node = _make_node(self.mod)
         name = "[TextureOverride_Component]"
@@ -1853,7 +1877,14 @@ class DragNodeEmitTests(unittest.TestCase):
                 "cloth_bind": "CommandListClothBind", "cloth_publish": "CommandListClothPublish",
                 "cloth_bone_input": True}
         node._inject_draw_hooks(sections, comp, "testns")
-        text = "\n".join(sections[name])
+        command = "CommandListDragBoneDraw_deadbeefP0_testns"
+        call = f"run = {command}"
+        body = "\n".join(sections[f"[{command}]"])
+        assert sections[name].count(call) == 2
+        assert body.count("run = CustomShaderDragBake") == 1
+        assert body.count("vb0->size") == 1
+        assert "ResourceDragHookInputVB0" not in body
+        text = "\n".join(sections[name]).replace(call, body)
         assert text.index("vb0 = ref ResourceSSMTBoneMatrixRender0Output") < text.index("run = CustomShaderDragBake")
         assert text.count("run = CommandListClothBind") == 2
         assert text.count("vb0 = ref ResourceDragSavedVB0_deadbeef_testns") == 2
@@ -1871,6 +1902,48 @@ class DragNodeEmitTests(unittest.TestCase):
         assert text.index("run = CommandListDragClearViewHits_testns") < text.index("run = CustomShaderDragBake")
         node._remove_existing_draw_hooks(sections)
         assert not any("ResourceDragSavedVB" in line for line in sections[name])
+        assert f"[{command}]" not in sections
+
+    def test_shared_bone_drag_keeps_each_draw_visibility_and_single_cloth_restore(self):
+        node = _make_node(self.mod)
+        name = "[TextureOverride_Cloth]"
+        original = ["hash = deadbeef", "match_first_index = 0", "ib = ResourceIndex",
+                    "; SSMT bone matrix before draw", "if $visible", "    drawindexed = 6, 0, 0",
+                    "else", "    drawindexed = 6, 6, 0", "endif", "; SSMT bone matrix end"]
+        sections = OrderedDict({name: list(original)})
+        command = "CommandListDragBoneDraw_deadbeefP0_testns"
+        for _ in range(2):
+            parts = node._collect_draw_parts(sections, "deadbeef")
+            comp = {"comp_name": "deadbeef", "parts": parts, "cloth": True,
+                    "cloth_bind": "CommandListClothBind", "cloth_publish": "CommandListClothPublish",
+                    "cloth_restore": "CommandListClothRestore", "cloth_bone_input": True,
+                    "object_id_map": {node._record_object_key(record): i
+                                      for i, record in enumerate(parts[0]["draw_records"])}}
+            node._inject_draw_hooks(sections, comp, "testns")
+            body = sections[f"[{command}]"]
+            text = "\n".join(body)
+            assert "ResourceDragSavedVB" not in text and "ssmtdrag_objvis" not in text
+            assert text.index("run = CommandListClothBind") < text.index("vb0->size")
+            assert text.index("vb0->size") < text.index("run = CommandListClothPublish")
+            assert text.index("$ObjectDetectAllowed_testns") < text.index("vb0->size")
+            branches = "\n".join(sections[name]).split("\nelse\n")
+            for index, branch in enumerate(branches):
+                assert branch.count(f"run = {command}") == 1
+                assert branch.count("run = CommandListClothRestore") == 1
+                assert "ResourceDragSavedVB" not in branch
+                flag = f"$ssmtdrag_objvis_testns_{index} = 1"
+                assert branch.index(f"run = {command}") < branch.index(flag) < branch.index("drawindexed")
+                assert branch.index("drawindexed") < branch.index("run = CommandListClothRestore")
+            node._remove_existing_draw_hooks(sections)
+            assert sections[name] == original
+        # A user section with the same name must be left intact.
+        sections[f"[{command}]"] = ["$user_hook = 1"]
+        node._inject_draw_hooks(sections, comp, "testns")
+        assert not any(line.strip() == f"run = {command}" for line in sections[name])
+        assert "\n".join(sections[name]).count("run = CustomShaderDragBake") == 2
+        node._remove_existing_draw_hooks(sections)
+        assert sections[f"[{command}]"] == ["$user_hook = 1"]
+        assert sections[name] == original
 
     def test_three_index_placeholder_skips_bake_and_detect_in_bone_draw(self):
         node = _make_node(self.mod)

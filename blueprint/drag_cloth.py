@@ -1996,6 +1996,39 @@ class _Emitter:
             "else", f"\t{var}pointer_held = 0", f"\t{var}intent = 0", "endif",
         ]
 
+    def _draw_slot_commands(self):
+        lines = [
+            f"{self.var}slot = 0",
+            "local $cloth_draw_id = @vb0",
+        ]
+        # The private bone draw already identified its slot. Only fall back to
+        # native/published aliases when that association is absent.
+        if self.bone_input:
+            lines += [
+                f"if $cloth_draw_id != 0 && {self.var}bone_slot != 0",
+                f"\t{self.var}slot = {self.var}bone_slot",
+            ]
+        lines += [
+            ("elif" if self.bone_input else "if") + " $cloth_draw_id != 0",
+            *(
+                f"\tlocal $cloth_matches_s{slot} = {self.var}source_valid_s{slot} == 1"
+                f" && $cloth_draw_id === @{self.r(f'SkinSource_s{slot}')}"
+                for slot in (1, 2)
+            ),
+            "\tif $cloth_matches_s1 && $cloth_matches_s2",
+            f"\t\t{self.var}slot = {self.var}last_skin_write_slot",
+            "\telif $cloth_matches_s1",
+            f"\t\t{self.var}slot = 1",
+            "\telif $cloth_matches_s2",
+            f"\t\t{self.var}slot = 2",
+        ]
+        for slot in (1, 2):
+            lines += [
+                f"\telif {self.var}ready_s{slot} == time && $cloth_draw_id === @{self.r(f'Published_s{slot}')}",
+                f"\t\t{self.var}slot = {slot}",
+            ]
+        return [*lines, "\tendif", "endif"]
+
     def emit(self):
         m = self.meta
         v = m["vertices"]
@@ -2168,41 +2201,7 @@ class _Emitter:
         lines = [
             f"{self.r('DrawVB0')} = ref vb0",
             f"{self.r('DrawVB2')} = ref vb2",
-            f"{self.var}slot = 0",
-            "if @vb0 != 0",
-            *(
-                f"\tlocal $cloth_matches_s{slot} = @vb0 === @{source(slot)}"
-                for slot in (1, 2)
-            ),
-            *(
-                f"\tlocal $cloth_published_s{slot} = @vb0 === @{self.r(f'Published_s{slot}')}"
-                for slot in (1, 2)
-            ),
-        ]
-        matches = {
-            slot: f"$cloth_matches_s{slot} && {self.var}source_valid_s{slot} == 1"
-            for slot in (1, 2)
-        }
-        if self.bone_input:
-            lines += [
-                f"\tif {self.var}bone_slot != 0",
-                f"\t\t{self.var}slot = {self.var}bone_slot",
-            ]
-        lines += [
-            f"\t{'elif' if self.bone_input else 'if'} {matches[1]} && {matches[2]}",
-            f"\t\t{self.var}slot = {self.var}last_skin_write_slot",
-            f"\telif {matches[1]}",
-            f"\t\t{self.var}slot = 1",
-            f"\telif {matches[2]}",
-            f"\t\t{self.var}slot = 2",
-        ]
-        for slot in (1, 2):
-            lines += [
-                f"\telif {self.var}ready_s{slot} == time && $cloth_published_s{slot}",
-                f"\t\t{self.var}slot = {slot}",
-            ]
-        lines += [
-            "\tendif", "endif",
+            *self._draw_slot_commands(),
             f"if {self.var}slot != 0",
             f"\t{self.var}seen = 1",
             "endif",
