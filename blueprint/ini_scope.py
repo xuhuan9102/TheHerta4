@@ -52,6 +52,9 @@ _DRAW_RE = re.compile(r"^(?:drawindexed(?:instanced)?|draw(?:instanced)?)\s*=", 
 _TTL_DRAW_CALL_RE = re.compile(
     r"^run\s*=\s*CommandList\\(?:EFMI)?TTL\\Draw\s*(?:;.*)?$", re.IGNORECASE
 )
+#: 拖拽节点写在绘制前后的破洞包装块；其中的条件行属于该绘制，不是新的兄弟分支。
+_TEAR_BEGIN = "; --- SSMT TEAR BEGIN ---"
+_TEAR_END = "; --- SSMT TEAR END ---"
 #: 命令列表调用（合并骨架 attach 等副作用，复制到多个块会重复执行）。
 _RUN_RE = re.compile(r"^run\s*=", re.IGNORECASE)
 #: 缓冲/着色器绑定行。
@@ -256,6 +259,9 @@ def iter_draw_units(lines, is_target=None):
        保留既有语义：目标绘制之后的独立条件块不应被跟着拖走（置顶 / 拆块时
        会把它当成新的代码范围起点）。
 
+    破洞包装块（``; --- SSMT TEAR BEGIN/END ---``）里的条件行属于该笔绘制；
+    包装内的 ``if`` 不截断单元，否则恢复块会落在单元之外而被后续重写拆散。
+
     单元内嵌套的材质切换 ``if``（在其绘制命令之前开启）整体属于该单元，不被
     拆散；嵌套 ``if`` 内部的 mesh 注释也会各自作为**带条件链**的单元产出，
     调用方可用 ``chain`` 区分层级。
@@ -263,6 +269,15 @@ def iter_draw_units(lines, is_target=None):
     line_list = list(lines or [])
     total = len(line_list)
     depths, stacks, block_ends = _scan_structure(line_list)
+    tear_owned = set()
+    tear_start = None
+    for index, line in enumerate(line_list):
+        key = str(line or "").strip()
+        if key == _TEAR_BEGIN:
+            tear_start = index
+        elif key == _TEAR_END and tear_start is not None:
+            tear_owned.update(range(tear_start, index + 1))
+            tear_start = None
 
     for start in range(total):
         mesh_match = _MESH_COMMENT_RE.search(str(line_list[start] or ""))
@@ -302,7 +317,11 @@ def iter_draw_units(lines, is_target=None):
                 if _ELSE_RE.match(stripped):
                     end = scan
                     break
-                if _IF_START_RE.match(stripped) and seen_same_depth_draw:
+                if (
+                    _IF_START_RE.match(stripped)
+                    and seen_same_depth_draw
+                    and scan not in tear_owned
+                ):
                     end = scan
                     break
             if scan_depth == unit_depth and (_DRAW_RE.match(stripped) or _TTL_DRAW_CALL_RE.match(stripped)):

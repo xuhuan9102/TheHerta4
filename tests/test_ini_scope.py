@@ -157,6 +157,25 @@ class IniScopeParsingTests(unittest.TestCase):
         self.assertEqual((by_name["A"]["start"], by_name["A"]["end"]), (0, 2))
         self.assertEqual(by_name["B"]["chain"][0][:2], (2, 5))
 
+    def test_iter_draw_units_keeps_tear_wrapper_inside_its_draw(self):
+        """破洞包装里的条件行属于当前绘制，不能截断后续的恢复块。"""
+        lines = [
+            "if $swapkey1 == 0",
+            "  ; [mesh:A]",
+            "  run = CommandList\\TTL\\Draw",
+            "  ; --- SSMT TEAR BEGIN ---",
+            "  if $ssmtdragtear_ready_A == 1",
+            "  run = CommandListDragTearTTLRestore_A",
+            "  endif",
+            "  ; --- SSMT TEAR END ---",
+            "  ; [mesh:B]",
+            "  drawindexed = 2,0,0",
+            "endif",
+        ]
+        units = list(ini_scope.iter_draw_units(lines))
+        self.assertEqual([(unit["start"], unit["end"]) for unit in units], [(1, 8), (8, 10)])
+        self.assertEqual(lines[units[0]["end"] - 1].strip(), "; --- SSMT TEAR END ---")
+
     def test_iter_draw_units_reports_condition_chain_and_ends_before_endif(self):
         lines = [
             "if $switch == 1",

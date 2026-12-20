@@ -138,6 +138,58 @@ def test_ttl_uses_existing_wrapper_and_preserves_glow_pass(tmp_path):
     assert "if ($swapkey1 == 0 && $swapkey2 == 1)" in result
 
 
+TEAR_TTL = KEY + r"""
+[TextureOverride_LOD0.abcde123_9_0]
+hash = abcde123
+ib = ResourceIB
+if $swapkey1 == 0
+  ; [mesh:Target]
+  Resource\TTL\TransparencyTex = ref ResourcePattern
+  $\TTL\_1 = 6
+  $\TTL\_2 = 3
+  $\TTL\_3 = 0
+  ; --- SSMT TEAR BEGIN ---
+  if $ssmtdragtear_ready_A == 1
+  run = CommandListDragTearTTLBind_A
+  endif
+  ; --- SSMT TEAR END ---
+  run = CommandList\TTL\Draw
+  run = CommandListGlowFXRun
+  ; --- SSMT TEAR BEGIN ---
+  if $ssmtdragtear_ready_A == 1
+  run = CommandListDragTearTTLRestore_A
+  endif
+  ; --- SSMT TEAR END ---
+  ; [mesh:Sibling]
+  drawindexed = 3, 0, 0
+endif
+"""
+
+
+def test_dissolve_keeps_tear_restore_inside_the_visible_branch(tmp_path):
+    result, applied, skipped, _ = _rewrite(tmp_path, TEAR_TTL, "DISSOLVE", BURN)
+    assert applied == {"Target"} and not skipped
+    assert result.count(r"run = CommandList\TTL\Draw") == 1
+    assert result.count("run = CommandListDragTearTTLRestore_A") == 1
+    # The sibling's re-opened gate lands before its mesh anchor, never inside a tear wrapper.
+    sibling = result.index("; [mesh:Sibling]")
+    sibling_gate = result[:sibling].rstrip().splitlines()[-1]
+    assert sibling_gate.startswith("if ") and "$ssmt_dissolve_shown_swapkey1" in sibling_gate
+    lines = result.splitlines()
+    begins = [index for index, line in enumerate(lines) if line.strip() == "; --- SSMT TEAR BEGIN ---"]
+    ends = [index for index, line in enumerate(lines) if line.strip() == "; --- SSMT TEAR END ---"]
+    assert len(begins) == len(ends) == 2
+    for start, end in zip(begins, ends):
+        block = [line.strip() for line in lines[start + 1:end]]
+        assert block[-1] == "endif"
+        assert sum(line.startswith("if ") for line in block) == 1
+        assert sum(line == "endif" for line in block) == 1
+        assert all("$ssmt_dissolve" not in line for line in block)
+    # Both the bind side (before TTL Draw) and the restore side survive the rewrite.
+    changed = result.replace("  run = CommandListGlowFXRun\n", "")
+    assert changed.index("run = CommandListDragTearTTLBind_A") < changed.index(r"run = CommandList\TTL\Draw")
+
+
 def test_burn_targets_with_one_switch_share_one_coverage_dispatch(tmp_path):
     result, applied, skipped, effect = _rewrite(
         tmp_path, STANDARD, "DISSOLVE", BURN, {"target": "Target", "sibling": "Sibling"},
