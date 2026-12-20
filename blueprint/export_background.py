@@ -303,6 +303,9 @@ def install_progress_bridge(stage_path: str) -> bool:
                     except Exception:
                         pass
 
+            if GlobalConfig.logic_name == "ZZMI":
+                from ..common.zzmi_draw_reuse import optimize_export
+                optimize_export(mod_export_path)
             _log.info(f"   ✅ 后处理节点执行完成: {len(postprocess_nodes)} 个节点")
 
         _PROGRESS_BRIDGE["model_cls"] = BluePrintModel

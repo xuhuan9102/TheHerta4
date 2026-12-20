@@ -1674,6 +1674,8 @@ class BluePrintModel:
                     f"后处理节点 '{pp_node.name}' 执行失败: {e}"
                 ) from e
 
+        from ..common.zzmi_draw_reuse import optimize_export
+        optimize_export(mod_export_path)
         LOG.info(f"   ✅ 后处理节点执行完成: {len(self.postprocess_nodes)} 个节点")
 
     def _output_debug_info_to_text_editor(self):

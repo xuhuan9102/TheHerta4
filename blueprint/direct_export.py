@@ -967,6 +967,10 @@ class DirectExportSession:
                     execute_postprocess(mod_export_path)
                 _report_postprocess_node(postprocess_node, export_progress.STATE_DONE)
 
+            if self.ordered_postprocess_nodes and GlobalConfig.logic_name == LogicName.ZZMI:
+                from ..common.zzmi_draw_reuse import optimize_export
+                optimize_export(mod_export_path)
+
             # 贴图计划兜底落盘：资源合并节点已在自身开头落盘，这里幂等；
             # 蓝图没有资源合并节点（或它被禁用）时也能把贴图盘出来。
             if TextureExportPlan is not None:

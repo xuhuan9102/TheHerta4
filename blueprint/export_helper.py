@@ -1606,8 +1606,10 @@ class BlueprintExportHelper:
         if not postprocess_nodes:
             return
 
+        completed = True
         for node in postprocess_nodes:
             if not hasattr(node, 'execute_postprocess') or not callable(node.execute_postprocess):
+                completed = False
                 print(f"Warning: Postprocess node type '{node.bl_idname}' is not registered, skipping")
                 continue
 
@@ -1617,6 +1619,7 @@ class BlueprintExportHelper:
                 node.execute_postprocess(mod_export_path)
             except Exception as e:
                 status = "error"
+                completed = False
                 print(f"Error executing postprocess node '{node.name}': {e}")
                 import traceback
                 traceback.print_exc()
@@ -1626,6 +1629,10 @@ class BlueprintExportHelper:
                     f"type={node.bl_idname} elapsed={time.perf_counter() - started:.3f}s "
                     f"status={status}"
                 )
+
+        if completed and GlobalConfig.logic_name == "ZZMI":
+            from ..common.zzmi_draw_reuse import optimize_export
+            optimize_export(mod_export_path)
 
     @staticmethod
     def clear_postprocess_caches():
