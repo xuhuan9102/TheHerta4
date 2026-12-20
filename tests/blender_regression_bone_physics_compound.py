@@ -53,10 +53,20 @@ def main():
         return physics.build_bone_physics(node, scene, node._rig_configuration(scene), 2,
                                           lambda _rig: False, node._physics_reserved_variables())
 
-    start = config()
     preview_signature = view._LivePreview.__new__(view._LivePreview)
     preview_signature.node = node
+    assert node.physics_solver == "SPRING"
+    spring = config()
+    assert spring.spring_bones and spring.solver_params[2] == 1
+    assert b"SSMT_PHYSICS_SPRING" in packing.solver_shader_source(b"original", spring.assets())
+    spring_signature = preview_signature._settings()
+    # Simulate a saved node from a .blend without this property.
+    node.property_unset("physics_solver")
+    assert node.physics_solver == "RIGID"
+    start = config()
+    assert not start.spring_bones
     before = preview_signature._settings()
+    assert spring_signature != before
     guide = node.physics_bodies[0].viewport_object
     assert not view.edited_guide(node.physics_bodies[0])
     # A manually touched legacy wire from older files is deliberately retained.
@@ -379,7 +389,9 @@ def test_self_collision_list():
                                         lambda _rig: False, node._physics_reserved_variables())
         assert cfg.self_collision_slots == (0,)
         assert cfg.self_collision_pairs == ()
-        assert packing.solver_shader_source(b"example", cfg.assets()) == b"example"
+        assert packing.solver_shader_source(b"example", cfg.assets()) == (
+            b"#define SSMT_PHYSICS_CAPSULES_ONLY 1\n#define SSMT_PHYSICS_SPRING 1\nexample"
+        )
     print("PASS: node-editor add consumes viewport rigid selection, never upper row; ownership and lists correct")
 
 

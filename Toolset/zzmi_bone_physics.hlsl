@@ -27,7 +27,6 @@ struct Body
     float4 rotation;
     float3 velocity;
     float3 angular;
-    float3 dampingReferenceVelocity;
     float3 target;
     float4 targetRotation;
     float3 localAxis;
@@ -47,9 +46,12 @@ struct Body
     float gravityScale;
     float angleLimit;
     float twistLimit;
+#if SSMT_PHYSICS_SPRING
+    float3 contactLever;
+    bool linked;
+#else
     float recoveryGap;
-    float3 linearLower;
-    float3 linearUpper;
+#endif
     uint groupLayers;
     uint collisionLayers;
     float3 boxHalf;
@@ -154,6 +156,21 @@ float3x3 box_axes(Body body)
     float3 x = normalize(side - y * dot(side, y));
     return float3x3(x, y, cross(x, y));
 }
+
+#if SSMT_PHYSICS_SPRING
+// Conservative world extents. Reuse them across every collider and self
+// pair in this substep. Impulses do not change the shapes until projection.
+float3 contact_extent(Body body)
+{
+#if SSMT_PHYSICS_COMPOUND
+    if (body.meshCount > 0u)
+        return body.radius.xxx;
+#endif
+    if (body.boxHalf.x > 0.0)
+        return mul(body.boxHalf - body.boxCorner, abs(box_axes(body))) + body.boxCorner;
+    return abs(axis_of(body)) * body.halfSegment + body.radius;
+}
+#endif
 
 float3 inverse_inertia(Body body, float3 load)
 {
@@ -288,6 +305,24 @@ void apply_contact_impulse(inout Body a, inout Body b, float3 leverA, float3 lev
     b.velocity -= impulse * b.inverseMass;
     if (a.contact >= 0.0) a.contact = max(a.contact, response);
     if (b.contact >= 0.0) b.contact = max(b.contact, response);
+#if SSMT_PHYSICS_SPRING
+    // Keep the deepest contact plane for the final pivot projection. All
+    // contacts still contribute impulses and friction above. Split a self
+    // contact between both bodies in proportion to their inverse masses.
+    float share = block ? penetration / (a.inverseMass + b.inverseMass)
+                        : stepTime * max(0.0, springImpulse - normalImpulse);
+    float pushA = share * a.inverseMass, pushB = share * b.inverseMass;
+    if (pushA * pushA > dot(a.contactCorrection, a.contactCorrection))
+    {
+        a.contactCorrection = normal * pushA;
+        a.contactLever = leverA;
+    }
+    if (pushB * pushB > dot(b.contactCorrection, b.contactCorrection))
+    {
+        b.contactCorrection = -normal * pushB;
+        b.contactLever = leverB;
+    }
+#else
     // As a collider backs out, resolve residual overlap without adding kinetic
     // energy. The integration pass bounds this shift and excludes it from velocity.
     float shift = stepTime * max(0.0, springImpulse - normalImpulse);
@@ -295,6 +330,7 @@ void apply_contact_impulse(inout Body a, inout Body b, float3 leverA, float3 lev
         shift += 0.7 * max(0.0, depth - 0.25) * fieldRadius / (a.inverseMass + b.inverseMass);
     a.contactCorrection += normal * (shift * a.inverseMass);
     b.contactCorrection -= normal * (shift * b.inverseMass);
+#endif
 }
 
 struct Contact
@@ -800,6 +836,7 @@ Contact compound_contact(Body a, Body b)
 
 Contact find_contact(Body a, Body b)
 {
+#if !SSMT_PHYSICS_CAPSULES_ONLY
 #if SSMT_PHYSICS_COMPOUND
     if (a.meshCount > 0u || b.meshCount > 0u)
         return compound_contact(a, b);
@@ -814,6 +851,7 @@ Contact find_contact(Body a, Body b)
     }
     if (b.boxHalf.x > 0.0)
         return capsule_box_contact(a, b);
+#endif
     return capsule_contact(a, b);
 }
 
@@ -871,6 +909,7 @@ float3 joint_response(Body child, Body parent, float3 armChild, float3 armParent
         + cross(inverse_inertia(parent, cross(armParent, impulse)), armParent);
 }
 
+#if !SSMT_PHYSICS_SPRING
 bool solve_joint(inout Body child, inout Body parent, inout float3 predicted, float sizeScale)
 {
     float3 localChild = rotate(conjugate(child.targetRotation), child.head - child.target);
@@ -910,10 +949,15 @@ bool solve_joint(inout Body child, inout Body parent, inout float3 predicted, fl
     parent.rotation = advance_rotation(parent.rotation, inverse_inertia(parent, cross(armParent, impulse)));
     return recovered;
 }
+#endif
 
-void limit_joint_rotation(inout Body child, Body parent)
+float4 joint_goal(Body child, Body parent)
 {
-    float4 goal = multiply(multiply(parent.rotation, conjugate(parent.targetRotation)), child.targetRotation);
+    return multiply(multiply(parent.rotation, conjugate(parent.targetRotation)), child.targetRotation);
+}
+
+void limit_joint_rotation(inout Body child, float4 goal)
+{
     if (child.twistLimit < 0.0)
     {
         float3 error = rotation_error(child.rotation, goal);
@@ -940,36 +984,124 @@ void limit_joint_rotation(inout Body child, Body parent)
     child.rotation = normalize(multiply(swing, advance_rotation(goal, axis * limited)));
 }
 
-void limit_joint_translation(inout Body child, Body parent)
+#if SSMT_PHYSICS_SPRING
+// Project the predicted center and spin onto rotation about one fixed pivot.
+// With inertia per unit mass J, the transverse angular displacement that
+// minimizes |cross(turn, arm) - travel|^2 + J * |turn - spin|^2 has this
+// scalar denominator. Axial spin survives even for an off-center shape.
+void solve_spring(inout Body body, float3 anchor, float4 goal, float3 baseTravel, float3 oldPosition,
+                  float stepTime, float sizeScale)
+{
+    float4 oldRotation = body.rotation;
+    float3 localArm = rotate(conjugate(body.targetRotation), body.target - body.head);
+    float3 arm = rotate(oldRotation, localArm);
+    float3 spin = stepTime * clamp(body.angular, -30.0, 30.0);
+    float3 travel = body.position - oldPosition;
+    float inertia = body.boxHalf.x > 0.0 ? dot(body.boxHalf, body.boxHalf) / 3.0
+        : 0.4 * body.radius * body.radius + body.halfSegment * body.halfSegment / 3.0;
+    float invPivot = rcp(max(dot(arm, arm) + inertia, 1e-8 * sizeScale * sizeScale));
+    float3 turn = spin + cross(arm, travel - baseTravel - cross(spin, arm)) * invPivot;
+
+    // Backward Euler for the restoring torque. Cap the angle, not each axis,
+    // so a sudden animation jump cannot flip a short bone in a single step.
+    float k = body.stiffness * stepTime * stepTime;
+    turn = (turn + k * rotation_error(goal, oldRotation)) / (1.0 + k);
+    float maxTurn = min(0.5, (body.linked ? 14.0 : 30.0) * stepTime);
+    turn *= min(1.0, maxTurn / max(length(turn), 1e-7));
+    body.rotation = advance_rotation(oldRotation, turn);
+    limit_joint_rotation(body, goal);
+    body.angular = rotation_error(body.rotation, oldRotation) / stepTime;
+    // Retain the animated base motion but not the parent's projected correction.
+    // Feeding that correction back as acceleration amplifies it down a long chain.
+    float3 newArm = rotate(body.rotation, localArm);
+    body.position = anchor + newArm;
+    body.velocity = (baseTravel + (newArm - arm)) / stepTime;
+}
+
+// Correct the residual at the contact point, without injecting that correction
+// into the velocity of this body or its children.
+void project_spring_contact(inout Body body, float3 anchor, float4 goal, bool external)
+{
+    float depth = length(body.contactCorrection);
+    if (depth < 1e-7)
+        return;
+    float3 normal = body.contactCorrection / depth;
+    float3 arm = body.position - anchor;
+    float3 axis = cross(arm + body.contactLever, normal);
+    // Leave a small clearance for linked cloth pulled back toward a moving
+    // support. Keep self contacts and explicit pass-through behavior unchanged.
+    bool guard = external && body.linked && body.blockDeepOverlap;
+    float push = guard ? 1.4 * depth : depth;
+    float3 correction = axis * (push / max(dot(axis, axis), 0.1 * body.radius * body.radius));
+    correction *= min(1.0, (guard ? 0.5 : 0.35) / max(length(correction), 1e-7));
+    float4 oldRotation = body.rotation;
+    body.rotation = advance_rotation(oldRotation, correction);
+    limit_joint_rotation(body, goal);
+    body.position = anchor + rotate(multiply(body.rotation, conjugate(oldRotation)), arm);
+}
+#else
+void limit_joint_translation(inout Body child, Body parent, float3 lower, float3 upper)
 {
     // A zero range on every axis means the joint is free to slide.
-    if (all(abs(child.linearLower) < 1e-9) && all(abs(child.linearUpper) < 1e-9))
+    if (all(abs(lower) < 1e-9) && all(abs(upper) < 1e-9))
         return;
     float3 localChild = rotate(conjugate(child.targetRotation), child.head - child.target);
     float3 localParent = rotate(conjugate(parent.targetRotation), child.head - parent.target);
     float3 gap = child.position + rotate(child.rotation, localChild)
         - parent.position - rotate(parent.rotation, localParent);
     float3 local = rotate(conjugate(parent.rotation), gap);
-    float3 limited = clamp(local, child.linearLower, child.linearUpper);
+    float3 limited = clamp(local, lower, upper);
     if (all(abs(limited - local) < 1e-6))
         return;
     child.position += rotate(parent.rotation, limited - local);
 }
+#endif
 
 void solve_soft_link(inout Body first, inout Body second, float rest, float stiffness, float interval,
-                     float sizeScale, inout float lambda)
+                     float sizeScale, inout float lambda, float damping)
 {
     float3 offset = second.position - first.position;
     float distance = length(offset);
     float inverseMass = first.inverseMass + second.inverseMass;
     if (distance < 1e-6 || inverseMass <= 0.0)
         return;
+#if SSMT_PHYSICS_SPRING
+    // Progressive resistance keeps a loaded skirt seam from opening while
+    // preserving the authored stiffness for small deflections. Double at 5%
+    // strain and bound the gain on extremely short links.
+    float strain = (distance - rest) / max(rest * 0.05, 1e-6);
+    // A pair of pinned arms can absorb part of the axial correction at
+    // each pivot. Compensate only for links between two dynamic bodies.
+    bool cloth = first.linked && second.linked;
+    float k = stiffness * (cloth ? 2.0 : 1.0) * (1.0 + min(strain * strain, 50.0)) * interval * interval;
+    // Implicit axial damping shares the distance, normal and mass calculation.
+    float drag = damping * interval / inverseMass;
+    float speed = dot(second.velocity - first.velocity, offset) / distance;
+    float impulse = (k * (distance - rest) + drag * speed * interval) / (1.0 + (k + drag) * inverseMass);
+#else
     float compliance = rcp(stiffness * interval * interval);
     float impulse = (distance - rest - compliance * lambda) / (inverseMass + compliance);
+#endif
     float limit = 0.05 * sizeScale / max(first.inverseMass, second.inverseMass);
     impulse = clamp(impulse, -limit, limit);
     lambda += impulse;
     float3 correction = offset * (impulse / distance);
+#if SSMT_PHYSICS_SPRING
+    if (cloth)
+    {
+        // Resist shear before it opens the seam. Use the animated separation
+        // as reference so a turn of the whole character does not lock the ring.
+        float3 slip = (second.velocity - first.velocity) * interval;
+        float3 shear = offset - (second.target - first.target);
+        // Keep the extra shear response bounded on long timesteps. The
+        // primary axial spring still uses the full elapsed interval.
+        float gain = min(1.0, rcp(120.0 * interval));
+        float dragWeight = min(0.2 * gain * gain, 4.0 * damping * interval);
+        float shearWeight = min(0.02 * gain * gain, stiffness * interval * interval * inverseMass);
+        correction += (dragWeight * slip + shearWeight * shear) / inverseMass;
+        correction *= min(1.0, limit / max(length(correction), 1e-8));
+    }
+#endif
     first.position += first.inverseMass * correction;
     second.position -= second.inverseMass * correction;
 }
@@ -1088,6 +1220,12 @@ void main()
     uint colliderCount = 0u, dynamicCount = 0u;
     float3 previousP[MaxBodies];
     float4 previousQ[MaxBodies];
+    // Keep per-actor read-only data out of Body so both 128-actor variants
+    // fit the cs_5_0 limit of 32 KiB of groupshared memory.
+    float2 dampingReference[MaxBodies];
+#if !SSMT_PHYSICS_SPRING
+    float3 linearLower[MaxBodies], linearUpper[MaxBodies];
+#endif
     float sizeScale = pow(abs(determinant), 1.0 / 3.0);
     uint historyStart = 2 + count * ActorRows;
     uint offsetStart = historyStart + max(count * count, 1u + 2u * count);
@@ -1095,6 +1233,10 @@ void main()
     uint stateRows;
     State.GetDimensions(stateRows);
     bool hasTargets = stateRows >= historyStart + 1u + 2u * count;
+#if SSMT_PHYSICS_SPRING
+    if (!hasTargets || !readJoints || JointOptions[1].x != 27151.0)
+        return;
+#endif
     bool hasMotionState = motionStateRow < stateRows;
 #if SSMT_PHYSICS_SELF_COLLISION
     // Reuse the unused part of the former pair table, or the appended rows
@@ -1152,7 +1294,13 @@ void main()
         uint jointRow = 2u + i * jointStride;
         float4 joint = readJoints ? JointOptions[jointRow] : float4(-1, 0, 0, 0);
         body.twistLimit = joint.x;
+#if !SSMT_PHYSICS_SPRING
         body.recoveryGap = joint.y * sizeScale;
+        linearLower[i] = readJoints ? JointOptions[jointRow + 2u].xyz * sizeScale : 0.0;
+        linearUpper[i] = readJoints ? JointOptions[jointRow + 3u].xyz * sizeScale : 0.0;
+#else
+        body.linked = JointOptions[jointRow + 3u].w > 0.0;
+#endif
         body.blockDeepOverlap = joint.z > 0.0 && body.mode == 2;
         body.groupLayers = readJoints ? (uint)clamp(joint.w, 0.0, 65535.0) : 1u;
         body.collisionLayers = 0xFFFFu;
@@ -1169,11 +1317,8 @@ void main()
             body.dynamicFriction = surface.y;
             body.restitution = clamp(surface.z, 0.0, 1.0);
             body.collisionLayers = (uint)clamp(surface.w, 0.0, 65535.0);
-            float4 lower = JointOptions[jointRow + 2u];
-            float4 upper = JointOptions[jointRow + 3u];
-            body.linearLower = lower.xyz * sizeScale;
-            body.linearUpper = upper.xyz * sizeScale;
         }
+#if !SSMT_PHYSICS_CAPSULES_ONLY
         if (readJoints && jointStride == 6u && body.mode != 0)
         {
             float4 box = JointOptions[jointRow + 4u];
@@ -1181,6 +1326,7 @@ void main()
             body.boxCorner = box.w * sizeScale;
             body.boxSide = JointOptions[jointRow + 5u].xyz;
         }
+#endif
         body.airDrag = hasAirProfile ? AirDrag[i] : 0.0;
         float settings = abs(Capsules[p+4u].w);
         body.gravityScale = settings >= 2.0 ? settings - 2.0 : 1.0;
@@ -1253,6 +1399,7 @@ void main()
             body.rotation = body.targetRotation;
         if (!all(isfinite(body.velocity))) body.velocity = 0.0;
         if (!all(isfinite(body.angular))) body.angular = 0.0;
+#if !SSMT_PHYSICS_SPRING
         if (advance && body.mode == 2)
         {
             float3 lag = body.position - body.target;
@@ -1266,6 +1413,7 @@ void main()
                 ++limitedCount;
             }
         }
+#endif
         bodies[i] = body;
         if (advance && body.radius > 0.0)
         {
@@ -1276,6 +1424,18 @@ void main()
         }
         previousP[i] = body.position;
         previousQ[i] = body.rotation;
+#if SSMT_PHYSICS_SPRING
+        // Dynamic actors need the previous animated pivot, not the collider
+        // interpolation data. Reconstruct it once per frame for all substeps.
+        if (advance && body.mode == 2)
+        {
+            uint row = historyStart + 1u + 2u * i;
+            previousQ[i] = State[row+1u];
+            previousP[i] = State[row].xyz + rotate(multiply(previousQ[i], conjugate(body.targetRotation)),
+                body.head - body.target);
+        }
+#endif
+        dampingReference[i] = 0.0;
     }
 
     if (advance)
@@ -1305,8 +1465,7 @@ void main()
                     float2 delta = bodies[i].target.xz - State[previous].xz;
                     float speedAlongMotion = clamp(dot(delta, direction) / elapsed, 0.0, horizontalSpeed);
                     float blend = hasAirProfile ? 1.0 : smoothstep(2.0 * sizeScale, 3.5 * sizeScale, speedAlongMotion);
-                    float2 velocity = direction * (speedAlongMotion * blend);
-                    bodies[i].dampingReferenceVelocity = float3(velocity.x, 0.0, velocity.y);
+                    dampingReference[i] = direction * (speedAlongMotion * blend);
                 }
             }
         }
@@ -1342,13 +1501,25 @@ void main()
         {
             stepTime = rcp(clamp(abs(settings.x), 60.0, 360.0));
             uint maxSubsteps = (uint)clamp(settings.y, 2.0, 16.0);
+#if SSMT_PHYSICS_SPRING
+            // Consume the same duration as the animated anchor. A fixed clock
+            // alternates between zero and one step above the nominal frequency.
+            steps = elapsed > 0.0 ? (uint)clamp(floor(elapsed / stepTime + 0.5), 1.0, (float)maxSubsteps) : 0u;
+            stepTime = min(elapsed, maxSubsteps * stepTime) / max(steps, 1u);
+#else
             float amount = reset || rebase || !enabled ? 0.0
                 : min(stamp.w + elapsed, stepTime * maxSubsteps);
             steps = min(maxSubsteps, (uint)floor(amount / stepTime + 1e-4));
             remainder = max(0.0, amount - steps * stepTime);
+#endif
         }
+#if SSMT_PHYSICS_SPRING
+        const bool jointsPerFrame = false;
+        const uint iterations = 1u;
+#else
         bool jointsPerFrame = settings.z < 0.0;
         uint iterations = (uint)clamp(abs(settings.z), 1.0, 12.0);
+#endif
         uint jointPasses = 0u;
         uint recoveries = 0u;
         if (!unchanged || limitedCount > 0u)
@@ -1359,6 +1530,9 @@ void main()
         {
             float3 stepP[MaxBodies];
             float4 stepQ[MaxBodies];
+#if SSMT_PHYSICS_SPRING
+            float3 extents[MaxBodies];
+#endif
             [loop] for (uint i = 0; i < count; ++i)
             {
                 Body body = bodies[i];
@@ -1378,23 +1552,42 @@ void main()
                 }
                 else
                 {
-                    float4 targetRotation = body.targetRotation;
-                    if (body.parent >= 0)
-                    {
-                        Body parent = bodies[body.parent];
-                        targetRotation = multiply(multiply(parent.rotation,
-                            conjugate(parent.targetRotation)), targetRotation);
-                    }
                     float decay = exp(-body.damping * stepTime);
-                    body.velocity = body.dampingReferenceVelocity + (body.velocity - body.dampingReferenceVelocity) * decay
+                    float3 reference = float3(dampingReference[i].x, 0.0, dampingReference[i].y);
+#if SSMT_PHYSICS_SPRING
+                    if (body.linked)
+                    {
+                        // Limit lag relative to the animated pivot. An abrupt stop
+                        // must not inject the full running speed into every link.
+                        float3 baseVelocity = (body.head - previousP[i]) / (stepTime * steps);
+                        float3 lag = body.velocity - baseVelocity;
+                        body.velocity = baseVelocity + lag * min(1.0, 0.7 * sizeScale / max(length(lag), 1e-7));
+                    }
+#endif
+                    body.velocity = reference + (body.velocity - reference) * decay
                         + float3(0, -9.81 * control.w * body.gravityScale * stepTime, 0);
                     // Integrate quadratic drag without reversing the velocity on long steps.
                     body.velocity.xz /= 1.0 + body.airDrag * length(body.velocity.xz) * stepTime;
+#if SSMT_PHYSICS_SPRING
+                    body.angular *= decay;
+                    body.position += stepTime * clamp(body.velocity, -12.0, 12.0);
+#else
+                    float4 targetRotation = body.targetRotation;
+                    if (body.parent >= 0)
+                        targetRotation = joint_goal(body, bodies[body.parent]);
                     body.angular = body.angular * decay + rotation_error(targetRotation, body.rotation)
                         * (body.stiffness * stepTime);
+#endif
                 }
+#if SSMT_PHYSICS_SPRING
+#if !SSMT_PHYSICS_SELF_COLLISION
+                if (body.mode != 2)
+#endif
+                    extents[i] = contact_extent(body);
+#endif
                 bodies[i] = body;
             }
+#if !SSMT_PHYSICS_SPRING
 #if SSMT_PHYSICS_SELF_COLLISION
             // One extra group consumes only the explicit unordered body pairs.
             // Both normal/simulated contacts share the same one-thread solver.
@@ -1463,6 +1656,7 @@ void main()
                         stepTime * clamp(bodies[actor].angular, -30.0, 30.0));
                 }
             }
+#endif
             bool solveAtFrameEnd = jointsPerFrame && step + 1u == steps;
             if (solveAtFrameEnd)
             {
@@ -1475,19 +1669,22 @@ void main()
             uint passes = !jointsPerFrame || solveAtFrameEnd ? iterations : 0u;
             jointPasses += passes;
             float interval = solveAtFrameEnd ? stepTime * steps : stepTime;
+#if !SSMT_PHYSICS_SPRING
             float multipliers[MaxSoftLinks];
             [loop] for (uint link = 0; link < linkCount; ++link)
                 multipliers[link] = 0.0;
+#endif
             [loop] for (uint iteration = 0; iteration < passes; ++iteration)
             {
+#if !SSMT_PHYSICS_SPRING
                 [loop] for (uint i = 0; i < count; ++i)
                 {
                     Body body = bodies[i];
                     if (body.mode != 2 || body.parent < 0)
                         continue;
                     Body parent = bodies[body.parent];
-                    limit_joint_rotation(body, parent);
-                    limit_joint_translation(body, parent);
+                    limit_joint_rotation(body, joint_goal(body, parent));
+                    limit_joint_translation(body, parent, linearLower[i], linearUpper[i]);
                     float3 predicted = stepP[i];
                     if (solve_joint(body, parent, predicted, sizeScale))
                         ++recoveries;
@@ -1495,6 +1692,7 @@ void main()
                     bodies[i] = body;
                     bodies[body.parent] = parent;
                 }
+#endif
                 [loop] for (uint link = 0; link < linkCount; ++link)
                 {
                     float4 spec = JointOptions[linkStart + link * 2u];
@@ -1502,23 +1700,140 @@ void main()
                     if (a >= count || b >= count || a == b || spec.w <= 0.0)
                         continue;
                     Body first = bodies[a], second = bodies[b];
+#if SSMT_PHYSICS_SPRING
+                    float multiplier = 0.0;
+                    float4 options = JointOptions[linkStart + link * 2u + 1u];
+                    solve_soft_link(first, second, spec.z * sizeScale, spec.w, interval, sizeScale, multiplier, options.x);
+                    // A matching link one row above shares a fraction of the
+                    // load. No additional constraint pass or ancestor traversal.
+                    uint2 parent = (uint2)options.yz - 1u;
+                    if (all(parent < count))
+                    {
+                        bodies[parent.x].position += 0.1 * (first.position - bodies[a].position);
+                        bodies[parent.y].position += 0.1 * (second.position - bodies[b].position);
+                    }
+#else
                     float multiplier = multipliers[link];
-                    solve_soft_link(first, second, spec.z * sizeScale, spec.w, interval, sizeScale, multiplier);
+                    solve_soft_link(first, second, spec.z * sizeScale, spec.w, interval, sizeScale, multiplier, 0.0);
                     multipliers[link] = multiplier;
-                    bodies[a] = first;
-                    bodies[b] = second;
+#endif
+                    bodies[a].position = first.position;
+                    bodies[b].position = second.position;
                 }
             }
             bool supported = false;
             bool quiet = unchanged;
+#if SSMT_PHYSICS_SPRING
+            // Handle the optional self pairs on predicted poses first. Then, in
+            // parent order, resolve each pivot and test its new pose against the
+            // animated colliders. Children see the corrected parent immediately.
+            [loop] for (uint index = 0u; index <= count; ++index)
+            {
+                bool selfPass = index == 0u;
+                uint actorIndex = 0u;
+                uint partners = colliderCount;
+                float3 anchor = 0.0;
+                float4 goal = 0.0;
+                Body body = (Body)0;
+                if (selfPass)
+                {
+#if SSMT_PHYSICS_SELF_COLLISION
+                    partners = selfPairs;
+#else
+                    continue;
+#endif
+                }
+                else
+                {
+                    actorIndex = (uint)JointOptions[4u + (index - 1u) * jointStride].w;
+                    if (actorIndex >= count)
+                        return;
+                    body = bodies[actorIndex];
+                    if (body.mode != 2)
+                        continue;
+                    anchor = body.head;
+                    goal = body.targetRotation;
+                    float4 previous = previousQ[actorIndex];
+                    float3 previousHead = previousP[actorIndex];
+                    float3 baseTravel = (body.head - previousHead) / steps;
+                    if (body.parent >= 0)
+                    {
+                        Body parent = bodies[body.parent];
+                        float4 swing = multiply(parent.rotation, conjugate(parent.targetRotation));
+                        anchor = parent.position + rotate(swing, body.head - parent.target);
+                        goal = multiply(swing, goal);
+                    }
+                    else if (step + 1u < steps && hasTargets)
+                    {
+                        // A standalone spring is attached to its own animated head.
+                        float fraction = (float)(step + 1u) / steps;
+                        goal = advance_rotation(previous, fraction * rotation_error(goal, previous));
+                        anchor = lerp(previousHead, body.head, fraction);
+                    }
+                    solve_spring(body, anchor, goal, baseTravel, stepP[actorIndex], stepTime, sizeScale);
+#if SSMT_PHYSICS_SELF_COLLISION
+                    project_spring_contact(body, anchor, goal, false);
+                    body.contactCorrection = 0.0;
+#endif
+                    extents[actorIndex] = contact_extent(body);
+                }
+                [loop] for (uint partner = 0u; partner < partners && strength > 0.0; ++partner)
+                {
+                    uint a = actorIndex, b;
+                    bool block;
+#if SSMT_PHYSICS_SELF_COLLISION
+                    if (selfPass)
+                    {
+                        float4 pair = JointOptions[selfStart + partner];
+                        if (!read_self_pair(pair, count, a, b))
+                            continue;
+                        body = bodies[a];
+                        block = pair.z != 1.0;
+                    }
+                    else
+#endif
+                    {
+                        b = colliderIndices[partner];
+                        block = body.blockDeepOverlap;
+                    }
+                    if (any(abs(body.position - bodies[b].position) > extents[a] + extents[b]))
+                        continue;
+                    Body second = bodies[b];
+                    apply_contact(body, second, strength, stepTime, block);
+#if SSMT_PHYSICS_SELF_COLLISION
+                    if (selfPass)
+                    {
+                        bodies[a] = body;
+                        bodies[b] = second;
+                        continue;
+                    }
+#endif
+                    // Kinematic colliders only receive contact diagnostics.
+                    bodies[b].contact = second.contact;
+                    bodies[b].contactForce = second.contactForce;
+                }
+                if (!selfPass)
+                {
+                    project_spring_contact(body, anchor, goal, true);
+                    bodies[actorIndex].position = body.position;
+                    bodies[actorIndex].rotation = body.rotation;
+                    bodies[actorIndex].velocity = body.velocity;
+                    bodies[actorIndex].angular = body.angular;
+                    bodies[actorIndex].contact = body.contact;
+                    bodies[actorIndex].contactForce = body.contactForce;
+                }
+            }
+#endif
             [loop] for (uint actorIndex = 0; actorIndex < count; ++actorIndex)
+            {
                 if (bodies[actorIndex].mode == 2)
                 {
                     Body body = bodies[actorIndex];
+#if !SSMT_PHYSICS_SPRING
                     if (passes > 0u && body.parent >= 0 && body.twistLimit >= 0.0)
-                        limit_joint_rotation(body, bodies[body.parent]);
+                        limit_joint_rotation(body, joint_goal(body, bodies[body.parent]));
                     if (body.parent >= 0)
-                        limit_joint_translation(body, bodies[body.parent]);
+                        limit_joint_translation(body, bodies[body.parent], linearLower[actorIndex], linearUpper[actorIndex]);
                     if (solveAtFrameEnd)
                     {
                         // Apply the correction over the full interval since the previous joint solve.
@@ -1533,6 +1848,7 @@ void main()
                         body.velocity = (body.position - stepP[actorIndex]) / stepTime;
                         body.angular = rotation_error(body.rotation, stepQ[actorIndex]) / stepTime;
                     }
+#endif
                     // A free drifting root must stay awake.
                     float reach = body.boxHalf.x > 0.0 ? length(body.boxHalf) : body.radius + body.halfSegment;
                     float spin = length(body.angular);
@@ -1562,11 +1878,15 @@ void main()
                     else
 #endif
                         quiet = quiet && pointSpeed < 0.025 * sizeScale && spin < 0.75;
+#if !SSMT_PHYSICS_SPRING
                     bodies[actorIndex] = body;
+#endif
                 }
+            }
             if (passes > 0u)
             {
                 restTime = quiet && supported && recoveries == 0u ? min(sleepDelay, restTime + interval) : 0.0;
+#if !SSMT_PHYSICS_SPRING
                 [loop] for (uint link = 0; link < linkCount; ++link)
                 {
                     uint row = linkStart + link * 2u;
@@ -1579,6 +1899,7 @@ void main()
                     bodies[a] = first;
                     bodies[b] = second;
                 }
+#endif
             }
         }
         [loop] for (uint i = 0; i < count; ++i)
@@ -1607,6 +1928,7 @@ void main()
     }
     if (!enabled)
         return;
+#if !SSMT_PHYSICS_SPRING
     float3 shoulderOffsets[MaxBodies];
     [loop] for (uint i = 0u; i < count; ++i)
     {
@@ -1649,6 +1971,7 @@ void main()
         if (offsetStart + actor < stateRows)
             State[offsetStart+actor] = float4(offset, 0.0);
     }
+#endif
 
     [loop] for (uint slot = 0; slot < min(followerCount, paletteRows / 12u); ++slot)
     {
@@ -1659,11 +1982,15 @@ void main()
         uint saved = 2u + ActorRows * (uint)index;
         if (!all(isfinite(State[saved])) || !all(isfinite(State[saved+1u])))
             continue;
+#if SSMT_PHYSICS_SPRING
+        float3 center = State[saved].xyz;
+#else
         float3 center = State[saved].xyz + renderOffsets[index];
         float3 lag = center - body.target;
         float distance = length(lag);
         if (distance > maxLag)
             center = body.target + lag * (maxLag / distance);
+#endif
         float4 swing = multiply(State[saved+1u], conjugate(body.targetRotation));
         float3x4 skin = read_skin(slot);
         float4x4 before = mul(world, float4x4(skin[0], skin[1], skin[2], float4(0,0,0,1)));

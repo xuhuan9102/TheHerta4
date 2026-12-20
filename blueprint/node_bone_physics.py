@@ -1,5 +1,6 @@
 """Blender setup for capsule bodies on the ZZMI bone-matrix node."""
 
+from collections import Counter
 import math
 import re
 import uuid
@@ -10,7 +11,9 @@ from mathutils import Vector
 from ..common.zzmi_armature_reconstruction import WORKSPACE_IMPORT_RIG_MARKER
 from ..common.zzmi_bone_matrix_playback import variable_name
 from ..common.zzmi_bone_matrix_snapshot import hotkey_value
-from ..common.zzmi_bone_physics import MAX_SELF_BODIES, BonePhysics, Capsule, RoundedBox, SoftLink, build_followers
+from ..common.zzmi_bone_physics import (
+    MAX_SELF_BODIES, MAX_SOFT_LINKS, BonePhysics, Capsule, RoundedBox, SoftLink, build_followers, soft_link_path,
+)
 from . import node_bone_physics_viewport as viewport
 from .bone_physics_compound_source import bake_guide_shape, bake_source
 from .node_bone_physics_batch import (
@@ -137,12 +140,26 @@ class SSMT_UL_BonePhysicsLinks(bpy.types.UIList):
         layout.label(text=f"{item.first} ↔ {item.second}")
 
 
+_LINK_ACTIONS = (
+    ("MANUAL", "手动", "手动设置软连接的两个端点"),
+    ("CHAIN", "依次连接", "在 3D 视图多选刚体，按绑定姿势下的空间距离连成一条开放的链"),
+    ("RING", "闭合成环", "在 3D 视图选中同一圈刚体，按环绕顺序连接并补上首尾连接"),
+)
+
+
 class SSMT_OT_BonePhysicsLinkEdit(bpy.types.Operator):
     bl_idname = "ssmt4.bone_physics_link_edit"
     bl_label = "编辑刚体软连接"
     bl_options = {"INTERNAL", "UNDO"}
 
     remove: bpy.props.BoolProperty(default=False)
+    selection: bpy.props.EnumProperty(items=_LINK_ACTIONS, default="MANUAL")
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.remove:
+            return "移除当前软连接"
+        return next(tip for action, _, tip in _LINK_ACTIONS if action == properties.selection)
 
     def execute(self, context):
         node = getattr(context, "node", None)
@@ -152,6 +169,20 @@ class SSMT_OT_BonePhysicsLinkEdit(bpy.types.Operator):
             if node.physics_links:
                 node.physics_links.remove(min(node.physics_link_index, len(node.physics_links) - 1))
                 node.physics_link_index = max(0, min(node.physics_link_index, len(node.physics_links) - 1))
+        elif self.selection != "MANUAL":
+            try:
+                pairs = _selected_soft_links(node, context, closed=self.selection == "RING")
+            except ValueError as exc:
+                self.report({"WARNING"}, str(exc))
+                return {"CANCELLED"}
+            if not pairs:
+                self.report({"INFO"}, "所选刚体之间的软连接已存在")
+                return {"CANCELLED"}
+            for first, second in pairs:
+                link = node.physics_links.add()
+                link.first, link.second = first, second
+            node.physics_link_index = len(node.physics_links) - 1
+            self.report({"INFO"}, f"已添加 {len(pairs)} 条软连接")
         else:
             node.physics_links.add()
             node.physics_link_index = len(node.physics_links) - 1
@@ -347,6 +378,8 @@ class SSMT_OT_BonePhysicsBodyEdit(bpy.types.Operator):
                 index = len(node.physics_bodies)
                 item = node.physics_bodies.add()
                 item.slot = slot
+                if node.physics_solver == "SPRING":
+                    item.allow_deep_overlap = False
                 item.length = max(float(bone.length), 0.012)
                 item.radius = max(0.005, item.length * 0.23)
             item.kind = self.action
@@ -377,12 +410,17 @@ class SSMT_OT_BonePhysicsPreview(bpy.types.Operator):
 def draw_physics(node, layout, context=None):
     box = layout.box()
     box.label(text="实时骨骼物理", icon="PHYSICS")
+    box.prop(node, "physics_solver")
     row = box.row(align=True)
     for kind, label in (("COLLIDER", "添加碰撞胶囊"), ("DYNAMIC", "添加刚体胶囊")):
         edit = row.operator(SSMT_OT_BonePhysicsBodyEdit.bl_idname, text=label, icon="ADD")
         edit.action = kind
     if not node.physics_bodies:
         return
+    if node.physics_solver == "SPRING" and any(
+        body.kind == "DYNAMIC" and body.allow_deep_overlap for body in node.physics_bodies
+    ):
+        box.label(text="裙摆防穿透请关闭「普通碰撞允许深穿透」", icon="INFO")
     row = box.row(align=True)
     row.prop(node, "physics_viewport_shapes")
     row.operator(SSMT_OT_BonePhysicsBodyEdit.bl_idname, text="同步胶囊", icon="FILE_REFRESH").action = "SYNC"
@@ -404,7 +442,10 @@ def draw_physics(node, layout, context=None):
     controls.operator(SSMT_OT_BonePhysicsSelfEdit.bl_idname, text="", icon="REMOVE").remove = True
 
     links = box.box()
-    links.label(text="软连接")
+    links.label(text=f"软连接（{len(node.physics_links)}/{MAX_SOFT_LINKS}）· 在 3D 视图多选刚体")
+    row = links.row(align=True)
+    row.operator(SSMT_OT_BonePhysicsLinkEdit.bl_idname, text="依次连接").selection = "CHAIN"
+    row.operator(SSMT_OT_BonePhysicsLinkEdit.bl_idname, text="闭合成环").selection = "RING"
     row = links.row(align=True)
     row.template_list(SSMT_UL_BonePhysicsLinks.__name__, "", node, "physics_links",
                       node, "physics_link_index", rows=2)
@@ -424,15 +465,17 @@ def draw_physics(node, layout, context=None):
     row.prop(node, "physics_force")
     box.prop(node, "physics_use_substeps")
     if node.physics_use_substeps:
-        box.prop(node, "physics_adaptive_substeps")
+        if node.physics_solver == "RIGID":
+            box.prop(node, "physics_adaptive_substeps")
         row = box.row(align=True)
         row.prop(node, "physics_step_hz")
         row.prop(node, "physics_max_substeps")
     else:
         box.prop(node, "physics_frame_steps")
-    row = box.row(align=True)
-    row.prop(node, "physics_joints_per_frame")
-    row.prop(node, "physics_joint_iterations")
+    if node.physics_solver == "RIGID":
+        row = box.row(align=True)
+        row.prop(node, "physics_joints_per_frame")
+        row.prop(node, "physics_joint_iterations")
     row = box.row(align=True)
     row.prop(node, "physics_var")
     row.prop(node, "physics_key")
@@ -480,6 +523,52 @@ def bone_sources(node, scene):
     }
 
 
+def _selected_soft_links(node, context, *, closed):
+    selected, from_view = selected_bodies(node, context)
+    if not from_view or not selected:
+        raise ValueError("请先在 3D 视图选中本节点的刚体")
+    sources = bone_sources(node, context.scene)
+    counts = Counter(body.slot for body in node.physics_bodies)
+    centers = {}
+    for body in selected:
+        source = sources.get(body.slot)
+        if body.kind != "DYNAMIC" or not viewport.guide_matches_source(body.viewport_object, node, source):
+            continue
+        if counts[body.slot] > 1:
+            raise ValueError(f"骨骼 {body.slot} 配置了多个物理体，请先消除重复编号")
+        armature, bone = source
+        center, _ = _body_center(body, armature.matrix_world @ bone.matrix_local, bone, False)
+        centers[body.slot] = tuple(center)
+    existing = {tuple(sorted((link.first, link.second))) for link in node.physics_links}
+    pending = [pair for pair in soft_link_path(centers, closed=closed) if tuple(sorted(pair)) not in existing]
+    if len(node.physics_links) + len(pending) > MAX_SOFT_LINKS:
+        raise ValueError(f"新增 {len(pending)} 条会超过 {MAX_SOFT_LINKS} 条软连接上限，本次未添加")
+    return pending
+
+
+def _body_center(item, bind, bone, mirror, preview_geometry=None):
+    """Use the same rest centers for selection ordering and exported link lengths."""
+    local_center = viewport.shape_offset(item) if item else Vector()
+    if item and viewport.uses_compound(item):
+        bake = bake_source if preview_geometry is None else preview_geometry.source
+        compound = bake(item.compound_collection, mirror)
+        offset = bind.to_3x3() @ local_center
+        if mirror:
+            offset.x = -offset.x
+        return Vector(compound.center) + offset, compound
+    if item:
+        local_center.y += bone.length / 2
+        if viewport.edited_guide(item) or viewport.scaled_guide_requires_convex(item):
+            seed = None if viewport.has_editable_guide(item) else viewport.analytic_guide_seed(item)
+            bake = bake_guide_shape if preview_geometry is None else preview_geometry.guide
+            compound = bake(item.viewport_object, bind, local_center, mirror, seed=seed)
+            return Vector(compound.center), compound
+    center = bind @ local_center
+    if mirror:
+        center.x = -center.x
+    return center, None
+
+
 def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved, *, preview_geometry=None):
     transforms = {}
     parents = {}
@@ -512,6 +601,7 @@ def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved, *, previ
                 actors.setdefault(parent, None)
         actors[slot] = item
 
+    spring_bones = node.physics_solver == "SPRING"
     capsules = []
     for slot, item in sorted(actors.items()):
         if slot not in transforms:
@@ -522,34 +612,16 @@ def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved, *, previ
         axis = bind.to_3x3() @ Vector((0, 1, 0))
         scale = axis.length
         axis.normalize()
-        local_center = viewport.shape_offset(item) if item else Vector()
-        local_center.y += bone.length / 2 if item else 0
-        center = bind @ local_center
+        center, compound = _body_center(item, bind, bone, mirror, preview_geometry)
         side = (bind.to_3x3() @ Vector((1, 0, 0))).normalized()
         if mirror:
-            head.x, center.x, axis.x = -head.x, -center.x, -axis.x
+            head.x, axis.x = -head.x, -axis.x
             side.x = -side.x
         radius, length = viewport.capsule_dimensions(item) if item else (0., 0.)
         collision_box = None
-        compound = None
-        if item and (viewport.uses_compound(item) or viewport.edited_guide(item)
-                     or viewport.scaled_guide_requires_convex(item)):
+        if compound is not None:
             if not math.isfinite(scale) or scale <= 1e-8:
                 raise ValueError(f"骨骼 {slot} 的绑定缩放无效，无法构建组合凸形")
-            if viewport.uses_compound(item):
-                bake = bake_source if preview_geometry is None else preview_geometry.source
-                compound = bake(item.compound_collection, mirror)
-                offset = bind.to_3x3() @ viewport.shape_offset(item)
-                if mirror:
-                    offset.x = -offset.x
-                center = Vector(compound.center) + offset
-            else:
-                seed = None
-                if not viewport.has_editable_guide(item):
-                    seed = viewport.analytic_guide_seed(item)
-                bake = bake_guide_shape if preview_geometry is None else preview_geometry.guide
-                compound = bake(item.viewport_object, bind, local_center, mirror, seed=seed)
-                center = Vector(compound.center)
             # Compound vertices are baked in bind world units already.
             radius, length = compound.radius / scale, 0.0
         elif item and viewport.uses_box(item):
@@ -567,7 +639,7 @@ def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved, *, previ
                 break
             visited.add(parent)
             parent = parents.get(parent, -1)
-        pin_translation = bool(item and item.kind == "DYNAMIC" and item.pin_translation)
+        pin_translation = bool(not spring_bones and item and item.kind == "DYNAMIC" and item.pin_translation)
         parent_body = actors.get(parent)
         if pin_translation and parent_body and parent_body.kind == "DYNAMIC":
             raise ValueError(f"骨骼 {slot} 的锁定挂点需要连接到动画父骨")
@@ -582,13 +654,13 @@ def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved, *, previ
             pin_translation=pin_translation,
             air_drag=item.air_drag if item and item.kind == "DYNAMIC" else 0.0,
             twist_limit=item.twist_angle if item and item.kind == "DYNAMIC" and item.limit_twist else None,
-            recovery_gap=item.recovery_gap if item and item.kind == "DYNAMIC" else 0.0,
+            recovery_gap=item.recovery_gap if not spring_bones and item and item.kind == "DYNAMIC" else 0.0,
             dynamic_friction=item.dynamic_friction if item else None,
             restitution=item.restitution if item else 0.0,
             group_layers=item.group_layers if item else 1,
             collision_layers=item.collision_layers if item else 0xFFFF,
             linear_limit=(tuple(item.linear_lower), tuple(item.linear_upper))
-            if item and item.kind == "DYNAMIC" and item.limit_linear else None,
+            if not spring_bones and item and item.kind == "DYNAMIC" and item.limit_linear else None,
             box=collision_box, compound=compound,
             allow_deep_overlap=item.allow_deep_overlap if item and item.kind == "DYNAMIC" else True,
             allow_self_deep_overlap=bool(item and item.kind == "DYNAMIC" and item.allow_self_deep_overlap),
@@ -604,6 +676,7 @@ def build_bone_physics(node, scene, rigs, capacity, mirror_x, reserved, *, previ
         soft_links=tuple(SoftLink(row.first, row.second, row.stiffness, row.damping)
                          for row in node.physics_links),
         self_collision_slots=self_collision_slots(node),
+        spring_bones=spring_bones,
     )
 
 

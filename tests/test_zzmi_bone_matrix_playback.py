@@ -1041,6 +1041,185 @@ def test_deep_self_contact_is_independent_of_external_contact(contact_solver, or
         solver.close()
 
 
+def test_spring_export_visits_parents_first_without_renumbering_bodies(tmp_path):
+    base = physics.Capsule(0, -1, 0, (0., 0., 0.), (0., 0., -1.), (0., 0., 0.),
+                           0., 0., 0., 0., 0., 0., 0.)
+    parent = replace(base, slot=2, parent=0, mode=2, center=(0., 0., -.05), radius=.02, mass=.1)
+    child = replace(parent, slot=1, parent=2, center=(0., 0., -.15), head=(0., 0., -.1))
+    settings = physics.BonePhysics(
+        (child, parent, base), (-1, 0, 1, -1, -1), "$physics", "$debug", "", "", "", True, False, 1., 8.,
+        joint_iterations=12, joints_per_frame=True, adaptive_substeps=True, spring_bones=True,
+        soft_links=(physics.SoftLink(1, 2, 140., 7.),),
+    )
+    assert settings.solver_params == (120, 8, 1, physics.SOLVER_PARAMS_TAG)
+    layer = layered.BoneMatrixLayer(clip(), {2: 0}, {}, "$play", "$frame", False, 5)
+    path = tmp_path / "physics.ini"
+    path.write_text(INI, encoding="utf-8")
+    playback.export_clip(path, None, None, clip(), rig_layers=(layer,), physics=settings)
+    assert "cs-t108 = ref ResourceSSMTBonePhysicsJointOptions" in path.read_text(encoding="utf-8")
+    res = tmp_path / "res"
+    rows = np.fromfile(res / "SSMTBonePhysicsJointOptions.buf", "<f4").reshape(-1, 4)
+    np.testing.assert_array_equal(rows[4:14:4, 3], (2, 1, 0))
+    np.testing.assert_array_equal(rows[14, :2], (0, 1))
+    np.testing.assert_array_equal(np.fromfile(res / "SSMTBonePhysicsFollowers.buf", "<i4"), settings.followers)
+    renderer = importlib.import_module(package.__name__ + ".common.zzmi_bone_physics_preview_dx11")
+    shader = (res / physics.SHADER).read_bytes()
+    assert shader == renderer._shader_source(settings.assets())
+    assert b"#define SSMT_PHYSICS_SPRING 1" in shader
+    assert b"#define SSMT_PHYSICS_CAPSULES_ONLY 1" in shader
+    box = physics.RoundedBox((.1, .1, .1), (1., 0., 0.), .01)
+    mixed = replace(settings, capsules=(child, replace(parent, box=box), base))
+    assert b"#define SSMT_PHYSICS_CAPSULES_ONLY" not in renderer._shader_source(mixed.assets())
+    with pytest.raises(ValueError, match="循环"):
+        replace(settings, capsules=(child, replace(parent, parent=1), base)).assets()
+
+
+def test_spring_chain_tracks_animation_above_solver_frequency(contact_solver):
+    root = physics.Capsule(0, -1, 0, (0., 0., 0.), (0., 0., -1.), (0., 0., 0.),
+                           0., 0., 0., 0., 0., 0., 0.)
+    bodies = tuple(physics.Capsule(
+        i, i-1, 2, (0., 0., -.12 * (i-.5)), root.axis, (0., 0., -.12 * (i-1)),
+        .025, .035, .1, 7., 28., .35, np.pi / 3,
+    ) for i in range(5, 0, -1)) + (root,)
+    cfg = physics.BonePhysics(bodies, physics.build_followers(bodies, {}, 6), "$p", "$d", "", "", "",
+                              True, False, 1., 8., spring_bones=True)
+    solver = contact_solver(cfg)
+    source = np.repeat(np.eye(4, dtype="<f4")[None, :3], 6, axis=0)
+    heads = np.array([(*body.head, 1.) for body in reversed(bodies[:-1])])
+    sequence = []
+    try:
+        for frame in range(433):
+            source[:, 0, 3] = 1.5 * frame / 144
+            sequence.append(solver.step(source, frame / 144, frame, 0, 1., 8.))
+        repeated = solver.step(source, 3., 432, 0, 1., 8.)
+        np.testing.assert_array_equal(repeated, sequence[-1])
+        reset = solver.step(source, 3., 433, 1, 1., 8.)
+        np.testing.assert_allclose(reset, source, atol=1e-6)
+    finally:
+        solver.close()
+    matrices = np.stack(sequence)
+    gap = (matrices[:, 1:] - matrices[:, :-1]) @ heads[..., None]
+    assert np.max(np.abs(gap)) < 3e-6
+    tip = (matrices[:, 5] - matrices[:, 0]) @ (0., 0., -.6, 1.)
+    assert np.max(np.abs(tip[:72, 0])) > .03
+    assert np.ptp(tip[-144:, 0]) < .002
+
+
+@pytest.mark.parametrize("motion, max_length_error, max_overlap", [
+    ("walk", .026, .003),
+    ("high_step", .075, .013),
+    ("turn", .060, .016),
+    ("stop", .098, .016),
+])
+def test_spring_skirt_keeps_closed_rings_clear_of_walking_legs(contact_solver, motion, max_length_error, max_overlap):
+    # 12 chains, four levels, a link across every seam including the last.
+    count, levels = 12, 4
+    waist = physics.Capsule(0, -1, 0, (0., 0., 0.), (0., 0., -1.), (0., 0., 0.),
+                            0., 0., .1, 7., 28., .35, np.pi / 3, allow_deep_overlap=False)
+    actors = [waist]
+    for center, radius, half in (
+        ((0., 0., -.055), .142, .032), ((0., 0., .15), .13, .08),
+        ((-.082, 0., -.255), .087, .18), ((.082, 0., -.255), .087, .18),
+    ):
+        actors.append(replace(waist, slot=len(actors), mode=1, center=center, head=center,
+                              radius=radius, half_segment=half))
+    links = []
+    for chain in range(count):
+        theta = 2 * np.pi * chain / count
+        radial = np.array([np.cos(theta), np.sin(theta), 0.])
+        axis = .12 * radial - (0., 0., np.sqrt(1. - .12 ** 2))
+        for level in range(levels):
+            slot = len(actors)
+            head = .184 * radial + .105 * level * axis
+            actors.append(replace(waist, slot=slot, mode=2, axis=tuple(axis), head=tuple(head),
+                                  center=tuple(head + .0525 * axis), radius=.024, half_segment=.0285,
+                                  parent=slot - 1 if level else 0))
+            neighbor = 5 + (chain + 1) % count * levels + level
+            links.append(physics.SoftLink(slot, neighbor, 140., 7.))
+    cfg = physics.BonePhysics(tuple(actors), physics.build_followers(actors, {}, len(actors)),
+                              "$p", "$d", "", "", "", True, False, 1., 8.,
+                              soft_links=tuple(links), spring_bones=True)
+    options = np.frombuffer(cfg.assets()[-1][1], "<f4").reshape(-1, 4)
+    link_start = 2 + 4 * len(actors)
+    np.testing.assert_array_equal(options[link_start + 1, 1:3], (0, 0))
+    np.testing.assert_array_equal(options[link_start + 3, 1:3], (6, 10))
+    solver = contact_solver(cfg)
+    source = np.repeat(np.eye(4, dtype="<f4")[None, :3], len(actors), axis=0)
+    sequence = []
+    try:
+        for frame in range(241 if motion == "walk" else 121):
+            t = frame / 60.
+            phase = t * {"walk": 1., "high_step": 1., "turn": 1.6, "stop": 1.75}[motion]
+            swing = .62 * np.sin(2 * np.pi * phase) * min(5 * phase, 1.) if phase < 2. else 0.
+            angles = swing, -swing
+            if motion == "high_step":
+                # Raise one thigh by 66 degrees, hold briefly, then lower it.
+                lift = np.clip(min(t / .27, (.66 - t) / .22), 0., 1.)
+                swing = 1.15 * (.5 - .5 * np.cos(np.pi * lift))
+                angles = swing, -.25 * swing
+            for slot, angle in zip((3, 4), angles):
+                c, s = np.cos(angle), np.sin(angle)
+                hip = np.array([actors[slot].center[0], 0., -.075])
+                rotation = np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+                source[slot, :, :3] = rotation
+                source[slot, :, 3] = hip - rotation @ hip
+            if motion == "turn":
+                yaw = np.pi * np.clip((t - .15) / .34, 0., 1.)
+                c, s = np.cos(yaw), np.sin(yaw)
+                transform = np.array(((c, -s, 0.), (s, c, 0.), (0., 0., 1.)))
+                inputs = transform @ source
+            else:
+                inputs = source
+                if motion == "stop":
+                    inputs = source.copy()
+                    inputs[:, 1, 3] += min(.77, t) * 2.75
+            sequence.append(solver.step(inputs, t, frame, 0, 1., 8.))
+    finally:
+        solver.close()
+    poses = np.stack(sequence)
+    assert np.isfinite(poses).all()
+    centers = np.array([(*body.center, 1.) for body in actors])
+    world = (poses @ centers[..., None])[..., 0]
+    cloth = world[:, 5:].reshape(len(sequence), count, levels, 3)
+    assert np.max(np.abs(cloth[:120] - cloth[0])) > .04
+    if motion == "walk":
+        assert np.max(np.ptp(cloth[-60:], axis=0)) < .003
+    lengths = np.linalg.norm(cloth - np.roll(cloth, 1, axis=1), axis=-1)
+    assert np.max(np.abs(lengths - lengths[0])) < max_length_error
+
+    # Project samples on each skirt segment onto the inner capsule axes.
+    spans = np.array([np.array(body.axis) * body.half_segment for body in actors])
+    edges = (poses[..., :3] @ spans[..., None])[..., 0]
+    inner = edges[:, None, 1:5]
+    radii = np.array([body.radius for body in actors[1:5]]) + .024
+    for fraction in np.linspace(-1., 1., 9):
+        sample = world[:, 5:] + fraction * edges[:, 5:]
+        offset = sample[:, :, None] - world[:, None, 1:5]
+        along = np.sum(offset * inner, axis=-1) / np.sum(inner ** 2, axis=-1)
+        gap = offset - inner * np.clip(along, -1., 1.)[..., None]
+        assert np.max(radii - np.linalg.norm(gap, axis=-1)) < max_overlap
+
+
+def test_selected_soft_links_follow_spatial_order():
+    ids = [0, 7, 5, 1, 6, 9, 3]
+    points = {slot: (np.cos(t), .8 * np.sin(t), 1.5 * np.sin(t) + .01 * np.cos(3 * t))
+              for slot, t in zip(ids, np.linspace(0., 2 * np.pi, len(ids), endpoint=False))}
+    expected = set(zip(ids, ids[1:] + ids[:1]))
+    ring = physics.soft_link_path(points, closed=True)
+    assert {frozenset(edge) for edge in ring} == {frozenset(edge) for edge in expected}
+    assert physics.soft_link_path(dict(reversed(points.items())), closed=True) == ring
+    row = {slot: (1., 0., float(i)) for i, slot in enumerate(ids)}
+    chain = physics.soft_link_path(row, closed=False)
+    assert len(chain) == len(ids) - 1
+    assert all(abs(ids.index(a) - ids.index(b)) == 1 for a, b in chain)
+    with pytest.raises(ValueError, match="环绕"):
+        physics.soft_link_path(row, closed=True)
+    with pytest.raises(ValueError, match="重合"):
+        physics.soft_link_path({**points, 11: points[5]}, closed=True)
+    with pytest.raises(ValueError, match="3 个"):
+        physics.soft_link_path({1: (0, 0, 0), 2: (1, 0, 0)}, closed=True)
+
+
 def test_soft_link_buffer_uses_bind_length_and_rejects_duplicate_endpoints():
     first = physics.Capsule(3, -1, 2, (0., 0., 0.), (0., 0., 1.), (0., 0., 0.),
                             .04, .08, .1, 5., 0., .3, 1., twist_limit=.2)

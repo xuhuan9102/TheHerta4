@@ -1,6 +1,8 @@
 """Pack capsule bodies and emit their private DX11 resources and controls."""
 
+from collections import Counter
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 import math
 import struct
 
@@ -24,6 +26,7 @@ SELF_END_TAG = 37161.
 SOLVER_PARAMS_TAG = 27148
 AIR_PARAMS_TAG = 27149
 JOINT_PARAMS_TAG = 27150
+SPRING_TAG = 27151
 
 
 def solver_shader_source(source, assets):
@@ -39,6 +42,10 @@ def solver_shader_source(source, assets):
             raise ValueError(f"启用组合凸形时，整组最多 {MAX_COMPOUND_ACTORS} 个物理体和挂接锚点")
         source = b"#define SSMT_PHYSICS_COMPOUND 1\n" + source
     if joint_options and len(joint_options[0]) >= 32:
+        if struct.unpack_from("<f", joint_options[0], 16)[0] == SPRING_TAG:
+            source = b"#define SSMT_PHYSICS_SPRING 1\n" + source
+            if not compounds and struct.unpack_from("<f", joint_options[0], 8)[0] == 4:
+                source = b"#define SSMT_PHYSICS_CAPSULES_ONLY 1\n" + source
         tag, first, count, end_tag = struct.unpack_from("<4f", joint_options[0], len(joint_options[0]) - 16)
         if tag == SELF_TAG and end_tag == SELF_END_TAG and 1 <= count <= 120 and first + count + 1 == len(joint_options[0]) // 16:
             source = b"#define SSMT_PHYSICS_SELF_COLLISION 1\n" + source
@@ -101,6 +108,43 @@ class SoftLink:
     damping: float
 
 
+def soft_link_path(centers, *, closed):
+    """Order selected slot IDs by their bind centers, independent of Blender selection order."""
+    slots = sorted(centers)
+    if len(slots) < (3 if closed else 2):
+        raise ValueError("闭合成环至少需要选中 3 个刚体" if closed else "请在 3D 视图选中至少 2 个刚体")
+    points = np.asarray([centers[slot] for slot in slots], dtype=np.float64)
+    if not np.isfinite(points).all():
+        raise ValueError("选中的刚体中心坐标无效")
+    distances = np.linalg.norm(points[:, None] - points[None, :], axis=2)
+    np.fill_diagonal(distances, np.inf)
+    if distances.min() < 1e-5:
+        raise ValueError("选中的刚体中心重合，无法确定连接顺序")
+    if closed:
+        # A tilted skirt need not lie in the world XY plane.
+        centered = points - points.mean(axis=0)
+        _, spread, axes = np.linalg.svd(centered, full_matrices=False)
+        xy = centered @ axes[:2].T
+        if spread[1] < 1e-5 or np.min(np.linalg.norm(xy, axis=1)) < 1e-5:
+            raise ValueError("无法确定环绕顺序，请只选同一圈刚体")
+        order = list(np.argsort(np.arctan2(xy[:, 1], xy[:, 0])))
+        # Make winding and start stable when the fitted axes flip.
+        start = order.index(0)
+        order = order[start:] + order[:start] + [0]
+        if order[-2] < order[1]:
+            order.reverse()
+    else:
+        # Grow from both ends of the closest pair, leaving the path open.
+        order = list(np.unravel_index(distances.argmin(), distances.shape))
+        distances[:, order] = np.inf
+        while len(order) < len(slots):
+            ends = distances[[order[0], order[-1]]]
+            end, neighbor = np.unravel_index(ends.argmin(), ends.shape)
+            order.insert(len(order) if end else 0, neighbor)
+            distances[:, neighbor] = np.inf
+    return [(slots[i], slots[j]) for i, j in zip(order, order[1:])]
+
+
 @dataclass(frozen=True)
 class BonePhysics:
     capsules: tuple
@@ -123,6 +167,7 @@ class BonePhysics:
     joints_per_frame: bool = False
     soft_links: tuple[SoftLink, ...] = ()
     self_collision_slots: tuple[int, ...] = ()
+    spring_bones: bool = False
 
     @property
     def has_boxes(self):
@@ -153,7 +198,7 @@ class BonePhysics:
 
     @property
     def has_joint_options(self):
-        return self.requires_precompiled_cache or bool(self.soft_links) or any(
+        return self.spring_bones or self.requires_precompiled_cache or bool(self.soft_links) or any(
             body.twist_limit is not None or body.recovery_gap or body.box is not None
             or not body.allow_deep_overlap or body.dynamic_friction is not None
             or body.restitution or body.group_layers != 1 or body.collision_layers != 0xFFFF
@@ -164,9 +209,11 @@ class BonePhysics:
     @property
     def solver_params(self):
         iterations = -self.joint_iterations if self.joints_per_frame else self.joint_iterations
+        if self.spring_bones:
+            iterations = 1
         if not self.use_substeps:
             return 0, -self.frame_steps, iterations, SOLVER_PARAMS_TAG
-        frequency = -self.step_hz if self.adaptive_substeps else self.step_hz
+        frequency = -self.step_hz if self.adaptive_substeps and not self.spring_bones else self.step_hz
         return frequency, self.max_substeps, iterations, SOLVER_PARAMS_TAG
 
     @property
@@ -207,8 +254,24 @@ class BonePhysics:
         if len(self.soft_links) > MAX_SOFT_LINKS:
             raise ValueError(f"骨骼物理最多支持 {MAX_SOFT_LINKS} 条软连接")
         boxes = self.has_boxes
-        rows = [(len(slots), len(self.soft_links), 6 if boxes else 4, 0), (0, 0, 0, 0)]
-        for body in self.capsules:
+        rows = [(len(slots), len(self.soft_links), 6 if boxes else 4, 0),
+                (SPRING_TAG if self.spring_bones else 0, 0, 0, 0)]
+        linked = set()
+        if self.spring_bones:
+            linked = {slot for link in self.soft_links for slot in (link.first, link.second)}
+            # Keep actor indices stable for followers, links, contacts and debug draws.
+            # The unused lower-limit w lanes carry a parent-first traversal.
+            graph = TopologicalSorter()
+            for i, body in enumerate(self.capsules):
+                if body.mode == 2 and body.parent in slots:
+                    graph.add(i, slots[body.parent])
+                else:
+                    graph.add(i)
+            try:
+                order = tuple(graph.static_order())
+            except CycleError as error:
+                raise ValueError("弹簧骨骼的父骨链存在循环") from error
+        for i, body in enumerate(self.capsules):
             if not 1 <= body.group_layers <= 0xFFFF or not 0 <= body.collision_layers <= 0xFFFF:
                 raise ValueError(f"骨骼 {body.slot} 的碰撞分组需要落在 1～16 层之间")
             lower, upper = body.linear_limit or ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
@@ -220,8 +283,8 @@ class BonePhysics:
                          body.recovery_gap, int(not body.allow_deep_overlap), float(body.group_layers)))
             rows.append((body.static_friction, body.sliding_friction, body.restitution,
                          float(body.collision_layers)))
-            rows.append((*lower, 0.0))
-            rows.append((*upper, 0.0))
+            rows.append((*lower, order[i] if self.spring_bones else 0.0))
+            rows.append((*upper, float(body.slot in linked and body.mode == 2)))
             if boxes:
                 box = body.box
                 if box is None:
@@ -234,12 +297,11 @@ class BonePhysics:
                 if not math.isclose(math.hypot(*box.side), 1., rel_tol=1e-4):
                     raise ValueError(f"骨骼 {body.slot} 的方盒侧轴无效")
                 rows.extend(((*box.half_extents, box.corner), (*box.side, 0.)))
-        pairs = set()
+        pairs = Counter(tuple(sorted((link.first, link.second))) for link in self.soft_links)
         for link in self.soft_links:
             pair = tuple(sorted((link.first, link.second)))
-            if link.first == link.second or pair in pairs or any(slot not in slots for slot in pair):
+            if link.first == link.second or pairs[pair] > 1 or any(slot not in slots for slot in pair):
                 raise ValueError(f"软连接的刚体端点缺失、重复或相同：{link.first} / {link.second}")
-            pairs.add(pair)
             first, second = (self.capsules[slots[slot]] for slot in pair)
             if first.mode != 2 and second.mode != 2:
                 raise ValueError("软连接至少一端需要动态刚体")
@@ -248,8 +310,18 @@ class BonePhysics:
                 raise ValueError("软连接两端的胶囊中心不能重合")
             if not math.isfinite(link.stiffness) or link.stiffness <= 0 or not math.isfinite(link.damping) or link.damping < 0:
                 raise ValueError("软连接需要大于零的刚度和非负阻尼")
+            # Only transmit tension into the matching edge of an adjacent
+            # skirt row. Encode actor indices plus one, reserving zero for none.
+            upstream = (0, 0)
+            if self.spring_bones and first.mode == second.mode == 2:
+                parents = (first.parent, second.parent)
+                if tuple(sorted(parents)) in pairs and all(
+                    slot not in pair and slot in slots and self.capsules[slots[slot]].mode == 2
+                    for slot in parents
+                ):
+                    upstream = tuple(slots[slot] + 1 for slot in parents)
             rows.extend(((slots[first.slot], slots[second.slot], rest, link.stiffness),
-                         (link.damping, 0, 0, 0)))
+                         (link.damping, *upstream, 0)))
         if self.has_compounds:
             table = len(rows)
             rows[0] = (*rows[0][:3], table)
@@ -273,13 +345,13 @@ class BonePhysics:
                     rows.extend((*vertex, 0.) for vertex in piece.vertices)
                     rows.extend((first, second, 0., 0.) for first, second in piece.edges)
             rows[table] = (*rows[table][:3], self.preview_vertices_per_body)
-        if pairs := self.self_collision_pairs:
+        if self_pairs := self.self_collision_pairs:
             first = len(rows)
-            for a, b in pairs:
+            for a, b in self_pairs:
                 # The former reserved zero also gives old pair records the safe default.
                 allow = self.capsules[a].allow_self_deep_overlap and self.capsules[b].allow_self_deep_overlap
                 rows.append((a, b, int(allow), 0.))
-            rows.append((SELF_TAG, first, len(pairs), SELF_END_TAG))
+            rows.append((SELF_TAG, first, len(self_pairs), SELF_END_TAG))
         return np.asarray(rows, dtype="<f4").tobytes()
 
     def constants(self, marker):

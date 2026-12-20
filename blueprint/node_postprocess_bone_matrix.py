@@ -575,6 +575,12 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
     physics_reset_key: bpy.props.StringProperty(name="重置快捷键", default="Ctrl+Alt+I")
     physics_on_load: bpy.props.BoolProperty(name="默认开启物理", default=True)
     physics_debug_on_load: bpy.props.BoolProperty(name="默认显示胶囊", default=False)
+    physics_solver: bpy.props.EnumProperty(
+        name="物理求解器", default="RIGID", items=(
+            ("SPRING", "弹簧骨骼", "适合头发、裙摆和挂件。固定骨头挂点，每子步从父到子求解一次"),
+            ("RIGID", "刚体", "保留双向关节作用、自由平移和多次迭代"),
+        ),
+    )
     physics_force: bpy.props.FloatProperty(name="排斥强度", default=8.0, min=0, max=1000.0)
     physics_gravity: bpy.props.FloatProperty(name="重力倍率", default=1.0, min=0, max=4.0)
     physics_use_substeps: bpy.props.BoolProperty(
@@ -591,7 +597,7 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
     )
     physics_step_hz: bpy.props.IntProperty(
         name="物理频率（Hz）", default=120, min=60, max=360,
-        description="每秒计算的固定物理子步数",
+        description="弹簧骨骼按帧时长均分子步，接近目标频率且每帧至少一步。刚体使用固定步长",
     )
     physics_max_substeps: bpy.props.IntProperty(
         name="每帧最多子步", default=8, min=2, max=16,
@@ -605,6 +611,11 @@ class SSMTNode_PostProcess_BoneMatrix(SSMTNode_PostProcess_Base):
         name="关节按帧求解", default=False,
         description="开启后，在一帧的最后一个碰撞子步结束时求解关节",
     )
+
+    def init(self, context):
+        super().init(context)
+        # Existing .blend nodes without this property retain their rigid solver.
+        self.physics_solver = "SPRING"
 
     def _list_controls(self, row, target):
         tools = row.column(align=True)

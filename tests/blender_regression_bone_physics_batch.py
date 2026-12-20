@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from runpy import run_path
-from math import isclose
+from math import cos, isclose, sin, tau
 
 from mathutils import Vector
 
@@ -161,6 +161,44 @@ def main():
         enum("shape", "CAPSULE")
         assert all(body.shape == "BOX" for body in node.physics_bodies)
         assert foreign_body.shape == "CAPSULE"
+
+        edit_links = bpy.ops.ssmt4.bone_physics_link_edit
+        def pairs():
+            return {tuple(sorted((link.first, link.second))) for link in node.physics_links}
+
+        assert edit_links(selection="CHAIN") == {"CANCELLED"}
+        select(shapes[5], shapes[3], shapes[6], shapes[4], shapes[10], foreign_shape)
+        assert edit_links(selection="CHAIN") == {"FINISHED"}
+        assert pairs() == {(3, 4), (4, 5), (5, 6)}
+        assert edit_links(selection="RING") == {"CANCELLED"}  # Collinear.
+        assert len(node.physics_links) == 3
+
+        # The rest ring is tilted and its slots are deliberately scrambled.
+        node.physics_links.clear()
+        ring = [4, 9, 2, 5, 1, 7, 3, 8, 6]
+        for i, slot in enumerate(ring):
+            t = tau * i / len(ring)
+            node.physics_bodies[slot].offset = (cos(t) - slot, .3 * sin(t) - .5, sin(t))
+        view.sync_capsules(node, scene)
+        select(*shapes[1:], foreign_shape)
+        existing = node.physics_links.add()
+        existing.first, existing.second, existing.stiffness = 9, 4, 777.
+        assert edit_links(selection="RING") == {"FINISHED"}
+        expected = {tuple(sorted(pair)) for pair in zip(ring, ring[1:] + ring[:1])}
+        assert pairs() == expected and len(node.physics_links) == len(ring)
+        assert node.physics_links[0].stiffness == 777.
+        assert edit_links(selection="RING") == {"CANCELLED"}
+        assert node.physics_link_index == len(ring) - 1
+        assert edit_links(remove=True) == {"FINISHED"}
+        assert edit_links(selection="RING") == {"FINISHED"} and pairs() == expected
+        node.physics_links.clear()
+        for _ in range(125):
+            node.physics_links.add()
+        assert edit_links(selection="RING") == {"CANCELLED"}
+        assert len(node.physics_links) == 125
+        node.physics_links.clear()
+        assert edit_links() == {"FINISHED"} and len(node.physics_links) == 1
+    print("PASS: spatial chains and rings, reversed duplicates, partial repair, capacity, manual edits")
     print("PASS: Node Editor property edits batch ten rigid bodies, colliders and mixed roles; guides, IDs and meshes preserved")
 
 

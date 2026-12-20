@@ -292,6 +292,15 @@ if "--dense-bench" in sys.argv:
     from statistics import median
     from time import perf_counter, sleep
 
+    # Above 64 actors the exporter selects 128 slots. Both layouts must stay
+    # within cs_5_0's 32 KiB groupshared limit, including box and joint data.
+    for spring in (False, True):
+        defines = "#define SSMT_PHYSICS_BODIES 128\n#define SSMT_PHYSICS_LINKS 128\n"
+        if spring:
+            defines += "#define SSMT_PHYSICS_SPRING 1\n"
+        assert compile_fast((defines + template).encode())
+    print("PASS: 128-actor rigid and spring solver variants compile")
+
     dense_probe = """
     [numthreads(32,1,1)]
     void main(uint3 id: SV_DispatchThreadID)

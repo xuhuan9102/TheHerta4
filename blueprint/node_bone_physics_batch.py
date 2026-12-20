@@ -279,8 +279,10 @@ def draw_body_controls(node, layout, context):
         if len(bodies) > 1:
             block.label(text=f"刚体参数（{len(dynamic)} 个）")
         for field in _DYNAMIC:
+            if node.physics_solver == "SPRING" and field in {"pin_translation", "limit_linear", "recovery_gap"}:
+                continue
             _draw_property(block, proxy, bodies, field)
-        if _eligible(bodies, "limit_linear"):
+        if node.physics_solver == "RIGID" and _eligible(bodies, "limit_linear"):
             for field, name in (("linear_lower", "线性下限"), ("linear_upper", "线性上限")):
                 block.label(text=name)
                 row = block.row(align=True)

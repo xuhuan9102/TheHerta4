@@ -477,7 +477,7 @@ class _LivePreview:
                      for item in (self.node.rigs or (self.node,)))
         return (rigs, bodies, links, self_collision_slots(self.node), self.node.physics_use_substeps, self.node.physics_adaptive_substeps, self.node.physics_step_hz,
                 self.node.physics_max_substeps, self.node.physics_joint_iterations, self.node.physics_frame_steps,
-                self.node.physics_joints_per_frame)
+                self.node.physics_joints_per_frame, self.node.physics_solver)
 
     def _request_driver(self):
         from .node_bone_physics import bone_sources, build_bone_physics

@@ -415,6 +415,7 @@
         "physics_reset_key": {"type": "STRING", "default": "Ctrl+Alt+I"},
         "physics_on_load": {"type": "BOOLEAN", "default": true},
         "physics_debug_on_load": {"type": "BOOLEAN", "default": false},
+        "physics_solver": {"type": "ENUM", "options": ["SPRING", "RIGID"], "default": "RIGID"},
         "physics_force": {"type": "FLOAT", "default": 8.0},
         "physics_gravity": {"type": "FLOAT", "default": 1.0},
         "physics_use_substeps": {"type": "BOOLEAN", "default": true},
