@@ -76,7 +76,7 @@ bl_info = {
     "name": "TheHerta4",
     "description": "Blender Plugin of SSMT4",
     "blender": (4, 5, 0),
-    "version": (4, 4, 63),
+    "version": (4, 4, 64),
     "location": "View3D",
     "category": "Generic"
 }
