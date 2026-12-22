@@ -177,6 +177,26 @@ class ObjBufferHelper:
         return ~numpy.isfinite(vectors).all(axis=1) | numpy.all(vectors == 0, axis=1)
 
     @staticmethod
+    def _prefers_imported_surface_basis(mesh):
+        """只有原生脸部表情部件才优先使用导入时的法线、切线。
+
+        ZZMI 脸部通过 ``Deform N`` 形态键驱动原生表情，这些部件需要保留
+        游戏原始 TBN，避免 Blender 求值后的法线/切线破坏表情法线基准。
+        其他部件（以及自己新建了普通形态键的部件）都以 Blender 当前求值
+        结果为准，否则用户编辑过的法线会被导入属性覆盖。
+        """
+        shape_keys = getattr(mesh, "shape_keys", None)
+        key_blocks = getattr(shape_keys, "key_blocks", None)
+        if not key_blocks:
+            return False
+        for key_block in key_blocks:
+            name = str(getattr(key_block, "name", "") or "").strip()
+            suffix = name[len("Deform"):].strip() if name.startswith("Deform") else ""
+            if suffix.isdigit():
+                return True
+        return False
+
+    @staticmethod
     def _parse_normal(
         mesh_loops,
         mesh_loops_length,
@@ -186,7 +206,7 @@ class ObjBufferHelper:
     ):
         # 统一获取法线数据
         normals = None
-        if mesh is not None:
+        if mesh is not None and ObjBufferHelper._prefers_imported_surface_basis(mesh):
             attr = mesh.attributes.get(IMPORTED_NORMAL_XYZ)
             if attr is not None and len(attr.data) == len(mesh.vertices):
                 loop_vertex_indices = numpy.empty(mesh_loops_length, dtype=numpy.int32)
@@ -304,7 +324,7 @@ class ObjBufferHelper:
 
         imported_xyz = None
         imported_w = None
-        if mesh is not None:
+        if mesh is not None and ObjBufferHelper._prefers_imported_surface_basis(mesh):
             xyz_attr = mesh.attributes.get(IMPORTED_TANGENT_XYZ)
             w_attr = mesh.attributes.get(IMPORTED_TANGENT_W)
             if (

@@ -77,7 +77,7 @@ FormatUtils = format_utils_module.FormatUtils
 
 
 class ImportedSurfaceBasisTests(unittest.TestCase):
-    def _parse_with_mixed_imported_basis(self):
+    def _parse_with_mixed_imported_basis(self, key_names=("Basis", "Deform 1")):
         class Records:
             def __init__(self, **fields):
                 self.fields = fields
@@ -96,6 +96,12 @@ class ImportedSurfaceBasisTests(unittest.TestCase):
         mesh = types.SimpleNamespace(
             vertices=[None, None, None],
             corner_normals=Records(vector=[[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, 1, 0]]),
+            shape_keys=(
+                types.SimpleNamespace(
+                    key_blocks=[types.SimpleNamespace(name=name) for name in key_names],
+                )
+                if key_names else None
+            ),
             attributes={
                 "3DMigoto_NORMAL_XYZ": types.SimpleNamespace(
                     data=Records(vector=[[0, 0, 1], [0, 0, 0], [np.nan, 0, 0]]),
@@ -129,6 +135,46 @@ class ImportedSurfaceBasisTests(unittest.TestCase):
         np.testing.assert_array_equal(
             tangents,
             [[0, 1, 0, 1], [0, 0, 1, -1], [0, 1, 0, 1], [0, 0, 1, 1]],
+        )
+
+    def test_non_face_parts_use_evaluated_basis_instead_of_imported_attributes(self):
+        normals, tangents = self._parse_with_mixed_imported_basis(key_names=None)
+
+        np.testing.assert_array_equal(
+            normals,
+            [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, 1, 0]],
+        )
+        np.testing.assert_array_equal(
+            tangents,
+            [[1, 0, 0, -1], [0, 0, 1, 1], [0, 1, 0, -1], [0, 0, 1, -1]],
+        )
+
+    def test_zzmi_non_face_parts_keep_evaluated_basis_and_handedness(self):
+        with mock.patch.object(obj_buffer_helper_module.GlobalConfig, "logic_name", "ZZMI"):
+            normals, tangents = self._parse_with_mixed_imported_basis(key_names=None)
+
+        np.testing.assert_array_equal(
+            normals,
+            [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, 1, 0]],
+        )
+        np.testing.assert_array_equal(
+            tangents,
+            [[1, 0, 0, 1], [0, 0, 1, -1], [0, 1, 0, 1], [0, 0, 1, 1]],
+        )
+
+    def test_user_shape_keys_without_native_deform_names_use_evaluated_basis(self):
+        with mock.patch.object(obj_buffer_helper_module.GlobalConfig, "logic_name", "ZZMI"):
+            normals, tangents = self._parse_with_mixed_imported_basis(
+                key_names=("Basis", "Smile", "Blink"),
+            )
+
+        np.testing.assert_array_equal(
+            normals,
+            [[0, 1, 0], [1, 0, 0], [0, 0, 1], [0, 1, 0]],
+        )
+        np.testing.assert_array_equal(
+            tangents,
+            [[1, 0, 0, 1], [0, 0, 1, -1], [0, 1, 0, 1], [0, 0, 1, 1]],
         )
 
     def test_zzmi_rebuilt_tangent_w_matches_final_uv0_orientation(self):
